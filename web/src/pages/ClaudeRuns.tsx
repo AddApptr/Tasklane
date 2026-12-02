@@ -43,12 +43,12 @@ export function ClaudeRunsPage() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800">
+      <div className="flex h-14 shrink-0 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800">
         <Bot className="size-4 text-[#d97757]" />
         <span className="font-medium">Claude runs</span>
       </div>
       <div className="flex-1 overflow-auto">
-        <div className="w-full max-w-[1600px] space-y-6 px-6 py-6 lg:px-8">
+        <div className="w-full space-y-6 px-6 py-6 lg:px-8">
           <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
             {[
               ['Runs this week', week.length],

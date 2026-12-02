@@ -88,6 +88,15 @@ test('issue lifecycle: create, board move, labels, comments, activity', async ()
   const guestComment = await call('POST', '/api/issues/CORE-1/comments', { body: 'Looks good @owner' }, guestCookie);
   assert.equal(guestComment.status, 200);
 
+  // A mention added by editing a comment notifies once; saving again, or keeping an old mention, does not repeat it.
+  const mentions = async () => (await call('GET', '/api/notifications', undefined, memberCookie)).json.filter((n: any) => n.kind === 'mention').length;
+  const plain = await call('POST', '/api/issues/CORE-1/comments', { body: 'First draft' });
+  const before = await mentions();
+  await call('PATCH', `/api/comments/${plain.json.id}`, { body: '@member please check' });
+  assert.equal(await mentions(), before + 1);
+  await call('PATCH', `/api/comments/${plain.json.id}`, { body: '@member please check again' });
+  assert.equal(await mentions(), before + 1);
+
   const timeline = (await call('GET', '/api/issues/CORE-1/timeline')).json;
   assert.ok(timeline.some((t: any) => t.item === 'activity' && t.field === 'state_id'));
   assert.ok(timeline.some((t: any) => t.item === 'comment'));
@@ -109,6 +118,18 @@ test('sub-issues, links, sprints and burndown', async () => {
   assert.equal(childDetail.links[0].kind, 'blocks');
   assert.equal(childDetail.links[0].direction, 'in');
 
+  // Permissions: linking needs member on the issue; a target in a project you can't see is "not found".
+  const denied = await call('POST', `/api/issues/${child.key}/links`, { target: 'CORE-1', kind: 'relates' }, guestCookie);
+  assert.equal(denied.status, 403);
+  assert.match(denied.json.error, /member permission required/);
+  await call('POST', '/api/projects', { name: 'Secret', key: 'SEC', is_private: true });
+  const secret = (await call('POST', '/api/projects/SEC/issues', { title: 'Hidden' })).json;
+  const hidden = await call('POST', `/api/issues/${child.key}/links`, { target: secret.key, kind: 'relates' }, memberCookie);
+  assert.equal(hidden.status, 404);
+  assert.equal(hidden.json.error, `Issue ${secret.key} not found`);
+  const missing = await call('POST', `/api/issues/${child.key}/links`, { target: 'SEC-999', kind: 'relates' }, memberCookie);
+  assert.equal(missing.json.error, 'Issue SEC-999 not found', 'same answer as a hidden issue');
+
   const cycle = (await call('POST', '/api/projects/CORE/cycles', { goal: 'Ship MVP' })).json;
   assert.equal(cycle.name, 'CORE Sprint 1');
   await call('POST', '/api/issues/bulk', { ids: [child.id, 'CORE-1'], patch: { cycle_id: cycle.id } });
@@ -125,13 +146,17 @@ test('sub-issues, links, sprints and burndown', async () => {
   assert.equal((await call('GET', `/api/issues/${child.key}`)).json.cycle_id, null);
 });
 
-test('plane features: modules, pages, intake, archive, worklogs, analytics, search', async () => {
-  const mod = (await call('POST', '/api/projects/CORE/modules', { name: 'Bidder' })).json;
-  await call('PATCH', '/api/issues/CORE-1', { module_ids: [mod.id] });
-  const mods = (await call('GET', '/api/projects/CORE/modules')).json;
+test('plane features: epics, pages, intake, archive, worklogs, analytics, search', async () => {
+  // Epics are issues of an epic type; their direct children are the epic's issues (as imported from Jira).
+  const epicType = (await call('GET', '/api/projects/CORE')).json.types.find((t: any) => t.is_epic);
+  const mod = (await call('POST', '/api/projects/CORE/issues', { title: 'Bidder', type_id: epicType.id })).json;
+  await call('PATCH', '/api/issues/CORE-1', { parent_id: mod.id });
+  const mods = (await call('GET', '/api/projects/CORE/epics')).json;
+  assert.equal(mods.length, 1);
+  assert.equal(mods[0].key, mod.key);
   assert.equal(mods[0].total, 1);
   assert.equal(mods[0].done, 1);
-  assert.equal((await call('GET', `/api/issues?module=${mod.id}`)).json.length, 1);
+  assert.equal((await call('GET', `/api/analytics?project=CORE&epic=${mod.id}`)).json.totals.total, 1);
 
   // Richer filters: epic (multi + none), status/label by name, story points, closed and updated windows.
   const ids = (url: string) => call('GET', url).then((r) => r.json.map((i: any) => i.key) as string[]);
@@ -172,6 +197,29 @@ test('plane features: modules, pages, intake, archive, worklogs, analytics, sear
   assert.ok(!(await call('GET', '/api/issues?project=CORE')).json.some((i: any) => i.key === 'CORE-1'));
   assert.equal((await call('GET', '/api/issues?project=CORE&archived=true')).json.length, 1);
 
+  // Sweep: closed issues outside a current sprint are archived; open ones and the active sprint's Done stay.
+  const coreP = (await call('GET', '/api/projects/CORE')).json;
+  const doneState = coreP.states.find((s: any) => s.category === 'completed').id;
+  const sprint = (await call('POST', '/api/projects/CORE/cycles', { name: 'Sweep sprint', status: 'active' })).json;
+  const mk = async (title: string, extra: object = {}) => (await call('POST', '/api/projects/CORE/issues', { title, ...extra })).json;
+  const loose = await mk('closed, no sprint', { state_id: doneState });
+  const inSprint = await mk('closed, active sprint', { state_id: doneState, cycle_id: sprint.id });
+  const open = await mk('still open');
+  const parent = await mk('parent of an archived child');
+  const child = await mk('closed child', { state_id: doneState, parent_id: parent.id });
+  assert.equal((await call('POST', '/api/projects/CORE/archive-closed', {}, memberCookie)).status, 403);
+  const dry = (await call('POST', '/api/projects/CORE/archive-closed', { dry_run: true })).json;
+  assert.ok(dry.matching >= 2 && dry.archived === 0);
+  assert.equal((await call('POST', '/api/projects/CORE/archive-closed', {})).json.archived, dry.matching);
+  const left = (await call('GET', '/api/issues?project=CORE')).json.map((i: any) => i.key);
+  assert.ok(!left.includes(loose.key) && !left.includes(child.key));
+  assert.ok(left.includes(inSprint.key) && left.includes(open.key));
+  // An archived child is gone from its parent's list and count.
+  const parentNow = (await call('GET', `/api/issues/${parent.key}`)).json;
+  assert.equal(parentNow.children.length, 0);
+  assert.deepEqual(parentNow.sub_issues, { total: 0, done: 0 });
+  assert.equal((await call('POST', '/api/projects/CORE/archive-closed', {})).json.archived, 0);
+
   assert.equal((await call('POST', `/api/issues/${req.json.key}/worklogs`, { minutes: 90 }, memberCookie)).status, 200);
   const a = (await call('GET', '/api/analytics?project=CORE')).json;
   assert.equal(a.totals.logged_minutes, 90);
@@ -199,6 +247,19 @@ test('plane features: modules, pages, intake, archive, worklogs, analytics, sear
   assert.equal(s.pages.length, 1);
   const home = (await call('GET', '/api/home', undefined, memberCookie)).json;
   assert.equal(home.workspaceName, 'Acme');
+});
+
+test('issue type patch only touches the fields that were sent', async () => {
+  const pid = (await call('GET', '/api/projects/CORE')).json.id;
+  const created = (await call('POST', `/api/projects/${pid}/types`, { name: 'Breakdown', color: '#06b6d4', icon: 'subtask', is_subtask: true })).json;
+  const recolored = (await call('PATCH', `/api/projects/${pid}/types/${created.id}`, { color: '#db2777' })).json;
+  assert.equal(recolored.color, '#db2777');
+  assert.equal(recolored.icon, 'subtask');
+  assert.equal(recolored.is_subtask, 1);
+  const reiconed = (await call('PATCH', `/api/projects/${pid}/types/${created.id}`, { icon: 'research' })).json;
+  assert.equal(reiconed.icon, 'research');
+  assert.equal(reiconed.is_subtask, 1);
+  assert.equal(reiconed.name, 'Breakdown');
 });
 
 test('api tokens authenticate and CSRF guard blocks cross-origin cookies', async () => {
@@ -270,7 +331,9 @@ test('project appearance: icon, background and uploaded images', async () => {
   assert.equal(ok.json.icon, 'emoji:🚀');
   assert.equal(ok.json.background, 'preset:ocean');
   assert.equal((await call('PATCH', '/api/projects/CORE', { icon: 'lucide:Rocket', background: 'color:#0ea5e9' })).status, 200);
-  for (const bad of [{ icon: 'javascript:alert(1)' }, { background: 'preset:nope' }, { background: 'url(x)' }, { icon: 'image:doesnotexist' }])
+  assert.equal((await call('PATCH', '/api/projects/CORE', { icon: 'bi:rocket-takeoff' })).json.icon, 'bi:rocket-takeoff');
+  assert.equal((await call('PATCH', '/api/projects/CORE', { icon: 'emoji:👩🏽‍💻' })).status, 200);
+  for (const bad of [{ icon: 'javascript:alert(1)' }, { icon: 'bi:Bad Name' }, { icon: 'lucide:lowercase' }, { background: 'preset:nope' }, { background: 'url(x)' }, { icon: 'image:doesnotexist' }])
     assert.equal((await call('PATCH', '/api/projects/CORE', bad)).status, 400, JSON.stringify(bad));
   assert.equal((await call('PATCH', '/api/projects/CORE', { icon: 'emoji:⚡' }, memberCookie)).status, 403);
 
@@ -294,4 +357,145 @@ test('project appearance: icon, background and uploaded images', async () => {
   assert.equal(set.status, 200);
   assert.equal(set.json.background, ref);
   assert.equal((await call('PATCH', '/api/projects/CORE', { icon: null, background: null })).json.icon, null);
+});
+
+test('workspace logo upload, serve, replace and remove', async () => {
+  const boundary = '----tl';
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c4890000000d4944415478da63f8ffff3f0005fe02fea7d6a5a50000000049454e44ae426082', 'hex');
+  const form = (mime: string, data: Buffer) =>
+    Buffer.concat([Buffer.from(`--${boundary}\r\nContent-Disposition: form-data; name="file"; filename="a"\r\nContent-Type: ${mime}\r\n\r\n`), data, Buffer.from(`\r\n--${boundary}--\r\n`)]);
+  const upload = (mime: string, data: Buffer, cookie = ownerCookie) =>
+    app.inject({ method: 'POST', url: '/api/workspace/logo', payload: form(mime, data), headers: { cookie, 'content-type': `multipart/form-data; boundary=${boundary}` } });
+
+  assert.equal((await call('GET', '/api/workspace')).json.logoUrl, null);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/workspace/logo' })).statusCode, 404);
+  assert.equal((await upload('image/svg+xml', Buffer.from('<svg/>'))).statusCode, 400);
+  assert.equal((await upload('image/png', png, memberCookie)).statusCode, 403);
+
+  const first = JSON.parse((await upload('image/png', png)).body).logoUrl;
+  assert.match(first, /^\/api\/workspace\/logo\?v=/);
+  assert.equal((await call('GET', '/api/workspace', undefined, memberCookie)).json.logoUrl, first);
+  const got = await app.inject({ method: 'GET', url: first });
+  assert.equal(got.statusCode, 200, 'logo is public so it works as the favicon');
+  assert.equal(got.headers['content-type'], 'image/png');
+
+  const second = JSON.parse((await upload('image/png', png)).body).logoUrl;
+  assert.notEqual(second, first, 'a new upload changes the URL so caches refresh');
+  assert.equal(fs.readdirSync(path.join(dir, 'uploads')).filter((f) => f.startsWith('workspace-logo-')).length, 1, 'old file is removed');
+
+  assert.equal((await call('DELETE', '/api/workspace/logo', undefined, memberCookie)).status, 403);
+  assert.equal((await call('DELETE', '/api/workspace/logo')).status, 200);
+  assert.equal((await call('GET', '/api/workspace')).json.logoUrl, null);
+  assert.equal((await app.inject({ method: 'GET', url: '/api/workspace/logo' })).statusCode, 404);
+});
+
+test('manual order: reorder a set of issues, move one next to another', async () => {
+  await call('POST', '/api/projects', { name: 'Order', key: 'ORD' });
+  const keys: string[] = [];
+  for (const t of ['a', 'b', 'c', 'd', 'e']) keys.push((await call('POST', '/api/projects/ORD/issues', { title: t })).json.key);
+  const order = async () => (await call('GET', '/api/issues?project=ORD&orderBy=position')).json.map((i: any) => i.title).join('');
+  assert.equal(await order(), 'edcba'); // new issues go on top
+
+  // Reorder a subset: the listed issues trade places, the others (c) stay put.
+  const sub = await call('POST', '/api/projects/ORD/issues/reorder', { keys: [keys[0], keys[1], keys[3], keys[4]] });
+  assert.equal(sub.status, 200);
+  assert.equal(sub.json.moved, 4);
+  assert.equal(await order(), 'abcde');
+  assert.equal((await call('POST', '/api/projects/ORD/issues/reorder', { keys })).json.moved, 0);
+
+  // Tied positions (as a Jira import leaves them) still end up in the requested order.
+  for (const k of keys) await call('PATCH', `/api/issues/${k}`, { position: 7 });
+  assert.equal(await order(), 'edcba');
+  await call('POST', '/api/projects/ORD/issues/reorder', { keys: [keys[2], keys[0], keys[4], keys[1], keys[3]] });
+  assert.equal(await order(), 'caebd');
+
+  assert.equal((await call('POST', '/api/projects/ORD/issues/reorder', { key: keys[3], before: keys[2] })).status, 200);
+  assert.equal(await order(), 'dcaeb');
+  await call('POST', '/api/projects/ORD/issues/reorder', { key: keys[3], after: keys[1] });
+  assert.equal(await order(), 'caebd');
+
+  // Ordering is not an edit: no activity entries, and it is refused across projects, with duplicates, or for guests.
+  const timeline = (await call('GET', `/api/issues/${keys[3]}/timeline`)).json;
+  assert.deepEqual(timeline.filter((t: any) => t.item === 'activity').map((t: any) => t.field), ['created']);
+  assert.equal((await call('POST', '/api/projects/ORD/issues/reorder', { keys: [keys[0], 'CORE-1'] })).status, 400);
+  assert.equal((await call('POST', '/api/projects/ORD/issues/reorder', { keys: [keys[0], keys[0]] })).status, 400);
+  assert.equal((await call('POST', '/api/projects/ORD/issues/reorder', { key: keys[0], before: keys[1], after: keys[2] })).status, 400);
+  assert.equal((await call('POST', '/api/projects/ORD/issues/reorder', { keys }, guestCookie)).status, 404); // guests do not even see the project
+});
+
+test('bulk move to another project carries comments, epic colour and parent links', async () => {
+  await call('POST', '/api/projects', { name: 'Source', key: 'MVA' });
+  await call('POST', '/api/projects', { name: 'Target', key: 'MVB' });
+  const src = (await call('GET', '/api/projects/MVA')).json;
+  const epicType = src.types.find((t: any) => t.is_epic);
+  const epic = (await call('POST', '/api/projects/MVA/issues', { title: 'Big epic', type_id: epicType.id })).json;
+
+  // Epic colour: set, validated, shown on the children's parent and in the epics list.
+  assert.equal((await call('PATCH', `/api/issues/${epic.key}`, { color: 'red' })).status, 400);
+  assert.equal((await call('PATCH', `/api/issues/${epic.key}`, { color: '#123abc' })).status, 200);
+  const child = (await call('POST', '/api/projects/MVA/issues', { title: 'Child', parent_id: epic.id })).json;
+  assert.equal(child.parent.is_epic, 1);
+  assert.equal(child.inherited_epic, null);
+  // Deeper down the chain the epic is inherited: grandchild → child → epic.
+  const grandchild = (await call('POST', '/api/projects/MVA/issues', { title: 'Grandchild', parent_id: child.id })).json;
+  assert.equal(grandchild.parent.is_epic, 0);
+  assert.deepEqual(grandchild.inherited_epic, { id: epic.id, key: epic.key, title: 'Big epic', color: '#123abc' });
+  const deeper = (await call('GET', `/api/issues?project=MVA`)).json.find((i: any) => i.title === 'Grandchild');
+  assert.equal(deeper.inherited_epic.id, epic.id);
+  assert.equal((await call('DELETE', `/api/issues/${grandchild.key}`)).status, 200);
+  assert.equal(child.parent.color, '#123abc');
+  assert.equal((await call('GET', '/api/projects/MVA/epics')).json[0].color, '#123abc');
+
+  await call('POST', `/api/issues/${child.key}/comments`, { body: 'keep me' });
+  const other = (await call('POST', '/api/projects/MVA/issues', { title: 'Other' })).json;
+  await call('POST', `/api/issues/${other.key}/links`, { target: child.key, kind: 'relates' });
+
+  // Aggregated boards are not a destination.
+  await call('POST', '/api/projects', { name: 'Combo', key: 'MVC' });
+  await call('PATCH', '/api/projects/MVC', { source_project_ids: ['MVA', 'MVB'] });
+  assert.equal((await call('POST', '/api/issues/bulk-move', { ids: [child.id], project: 'MVC' })).status, 400);
+  // Someone who is not a member may not move anything.
+  assert.notEqual((await call('POST', '/api/issues/bulk-move', { ids: [child.id], project: 'MVB' }, guestCookie)).status, 200);
+
+  const moved = await call('POST', '/api/issues/bulk-move', { ids: [epic.id, child.id], project: 'MVB' });
+  assert.equal(moved.status, 200);
+  const [newEpic, newChild] = moved.json;
+  assert.match(newEpic.key, /^MVB-/);
+  assert.equal(newEpic.color, '#123abc');
+  assert.equal(newEpic.type.is_epic, 1);
+  // The child still belongs to the (moved) epic.
+  assert.equal(newChild.parent.id, newEpic.id);
+  assert.equal((await call('GET', `/api/issues/${epic.key}`)).status, 404);
+  const timeline = (await call('GET', `/api/issues/${newChild.key}/timeline`)).json;
+  assert.ok(timeline.some((t: any) => t.item === 'comment' && t.body === 'keep me'));
+  assert.ok(timeline.some((t: any) => t.item === 'activity' && t.field === 'project' && t.old_value === child.key));
+  const detail = (await call('GET', `/api/issues/${newChild.key}`)).json;
+  assert.equal(detail.links.length, 1);
+  assert.equal(detail.links[0].issue.key, other.key);
+});
+
+test('bulk move is all or none, refuses to drop an epic type and returns fresh rows', async () => {
+  await call('POST', '/api/projects', { name: 'Epic source', key: 'MVE' });
+  await call('POST', '/api/projects', { name: 'No epics', key: 'MVF' });
+  await call('POST', '/api/projects', { name: 'Epic target', key: 'MVG' });
+  const src = (await call('GET', '/api/projects/MVE')).json;
+  const epic = (await call('POST', '/api/projects/MVE/issues', { title: 'Epic', type_id: src.types.find((t: any) => t.is_epic).id })).json;
+  const child = (await call('POST', '/api/projects/MVE/issues', { title: 'Child', parent_id: epic.id })).json;
+  const plain = (await call('POST', '/api/projects/MVE/issues', { title: 'Plain' })).json;
+
+  // MVF has no epic type: the epic cannot go there, and neither does anything else in the same request.
+  const noEpics = (await call('GET', '/api/projects/MVF')).json;
+  assert.equal((await call('DELETE', `/api/projects/MVF/types/${noEpics.types.find((t: any) => t.is_epic).id}`)).status, 200);
+  const refused = await call('POST', '/api/issues/bulk-move', { ids: [plain.id, epic.id], project: 'MVF' });
+  assert.equal(refused.status, 400);
+  assert.match(refused.json.error ?? refused.json.message, /epic/);
+  assert.equal((await call('GET', `/api/issues/${plain.key}`)).status, 200);
+  assert.equal((await call('GET', `/api/issues/${epic.key}`)).status, 200);
+
+  // The child is listed before its epic: the returned child points at the epic's new row.
+  const moved = await call('POST', '/api/issues/bulk-move', { ids: [child.id, epic.id], project: 'MVG' });
+  assert.equal(moved.status, 200);
+  const [newChild, newEpic] = moved.json;
+  assert.equal(newChild.parent.id, newEpic.id);
+  assert.equal(newChild.parent.is_epic, 1);
 });

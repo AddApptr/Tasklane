@@ -1,5 +1,5 @@
-import { useEffect, useState, type ReactNode } from 'react';
-import { BrowserRouter, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { QueryClientProvider, useQuery } from '@tanstack/react-query';
 import {
   BarChart3,
@@ -10,8 +10,7 @@ import {
   FileText,
   Home,
   Inbox,
-  Kanban,
-  Layers3,
+  Zap,
   LayoutGrid,
   ListTodo,
   LogOut,
@@ -26,11 +25,11 @@ import {
   Tray,
 } from './icons';
 import { api, queryClient, useLiveUpdates, useMe, useNotificationCount, useProjects, useWorkspace, type Issue, type Project } from './api';
-import { ProjectIcon } from './components/appearance';
-import { Modal, StateIcon, Toaster, TypeIcon, cx } from './ui';
+import { ProjectIcon, ProjectIconStack } from './components/appearance';
+import { Avatar, LogoMark, Modal, StateIcon, Toaster, TypeIcon, cx } from './ui';
 import { CreateIssueHost, openCreateIssue } from './components/CreateIssueModal';
 import { IssuePanel } from './pages/IssuePage';
-import { ProjectIssuesPage, CyclesPage, CycleDetailPage, ModulesPage, ModuleDetailPage, ArchivesPage } from './pages/ProjectPages';
+import { ProjectIssuesPage, CyclesPage, CycleDetailPage, EpicsPage, EpicDetailPage, ArchivesPage, AggregateBacklogPage } from './pages/ProjectPages';
 import { HomePage } from './pages/Home';
 import { InboxPage } from './pages/Inbox';
 import { MyIssuesPage } from './pages/MyIssues';
@@ -40,7 +39,7 @@ import { ReportsPage } from './pages/Reports';
 import { PagesPage } from './pages/Docs';
 import { SettingsPage, ProjectSettingsPage } from './pages/Settings';
 import { ClaudeRunsPage } from './pages/ClaudeRuns';
-import { LoginPage, SetupPage, InvitePage } from './pages/Auth';
+import { LoginPage, SetupPage, InvitePage, McpConnectPage } from './pages/Auth';
 
 export default function App() {
   return (
@@ -50,6 +49,7 @@ export default function App() {
           <Route path="/login" element={<LoginPage />} />
           <Route path="/setup" element={<SetupPage />} />
           <Route path="/invite/:token" element={<InvitePage />} />
+          <Route path="/connect/mcp" element={<McpConnectPage />} />
           <Route path="/*" element={<AuthGate />} />
         </Routes>
         <Toaster />
@@ -92,6 +92,22 @@ function Shell() {
   const projectKey = /^\/p\/([^/]+)/.exec(loc.pathname)?.[1];
   const [paletteOpen, setPaletteOpen] = useState(false);
   const nav = useNavigate();
+  const peekRef = useRef<HTMLElement>(null);
+
+  // The peek panel closes on a click anywhere outside it. Popovers, modals, toasts and the emoji picker render in
+  // portals with `fixed` positioning outside the panel, so a click in one of those still counts as "inside".
+  useEffect(() => {
+    if (!peek) return;
+    const onDown = (e: PointerEvent) => {
+      const t = e.target as HTMLElement | null;
+      if (!t || peekRef.current?.contains(t) || t.closest('.fixed')) return;
+      const next = new URLSearchParams(params);
+      next.delete('peek');
+      setParams(next);
+    };
+    document.addEventListener('pointerdown', onDown);
+    return () => document.removeEventListener('pointerdown', onDown);
+  }, [peek, params, setParams]);
 
   // Global keyboard shortcuts (Plane/Linear style).
   useEffect(() => {
@@ -100,6 +116,8 @@ function Shell() {
       const t = e.target as HTMLElement;
       const typing = t.isContentEditable || ['INPUT', 'TEXTAREA', 'SELECT'].includes(t.tagName);
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        // A markdown editor has already used ⌘K to insert a link.
+        if (e.defaultPrevented) return;
         e.preventDefault();
         setPaletteOpen((o) => !o);
         return;
@@ -143,8 +161,9 @@ function Shell() {
           <Route path="/p/:key/issues" element={<ProjectIssuesPage />} />
           <Route path="/p/:key/cycles" element={<CyclesPage />} />
           <Route path="/p/:key/cycles/:cycleId" element={<CycleDetailPage />} />
-          <Route path="/p/:key/epics" element={<ModulesPage />} />
-          <Route path="/p/:key/epics/:moduleId" element={<ModuleDetailPage />} />
+          <Route path="/p/:key/backlog" element={<AggregateBacklogPage />} />
+          <Route path="/p/:key/epics" element={<EpicsPage />} />
+          <Route path="/p/:key/epics/:epicKey" element={<EpicDetailPage />} />
           <Route path="/p/:key/modules/*" element={<LegacyModulesRedirect />} />
           <Route path="/p/:key/views" element={<LegacyViewsRedirect />} />
           <Route path="/p/:key/archives" element={<ArchivesPage />} />
@@ -157,7 +176,9 @@ function Shell() {
         </Routes>
       </main>
       {peek && (
-        <aside className="fixed inset-y-0 right-0 z-30 flex w-full max-w-[760px] flex-col border-l border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-950">
+        // Tinted, not the page background (white; zinc-950 in dark), so the open issue reads as a layer over the list; its
+        // white cards stand out on it.
+        <aside ref={peekRef} className="fixed inset-y-0 right-0 z-30 flex w-full max-w-[850px] flex-col border-l border-zinc-300 bg-[#f7f7f8] shadow-2xl dark:border-zinc-700 dark:bg-zinc-900">
           <IssuePanel
             issueKey={peek}
             mode="peek"
@@ -192,14 +213,26 @@ function NavItem({ to, icon, children, badge, end }: { to: string; icon: ReactNo
       to={to}
       end={end}
       className={({ isActive }) =>
-        cx('flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] text-zinc-700 hover:bg-zinc-200/60 dark:text-zinc-300 dark:hover:bg-zinc-800', isActive && 'bg-zinc-200/80 font-medium text-zinc-900 dark:bg-zinc-800 dark:text-white')
+        // Active: tinted text (icon included) on the highlight.
+        cx('group flex items-center gap-2 rounded-md px-2 py-1.5 text-[13px] hover:bg-zinc-200/60 dark:hover:bg-zinc-800', isActive ? 'bg-zinc-200/80 font-medium text-brand-700 dark:bg-zinc-800 dark:text-brand-400' : 'text-zinc-700 dark:text-zinc-300')
       }
     >
-      <span className="text-zinc-500">{icon}</span>
+      <span className="text-zinc-500 group-aria-[current=page]:text-inherit">{icon}</span>
       <span className="flex-1 truncate">{children}</span>
       {!!badge && <span className="rounded-full bg-brand-600 px-1.5 text-[10px] font-semibold text-white">{badge}</span>}
     </NavLink>
   );
+}
+
+/** Point the browser tab icon at the workspace logo, falling back to the built-in icon from index.html. */
+function useFavicon(url: string | null | undefined) {
+  useEffect(() => {
+    const link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+    if (!link) return;
+    const original = link.dataset.default ?? link.getAttribute('href') ?? '';
+    link.dataset.default = original;
+    link.href = url || original;
+  }, [url]);
 }
 
 function Sidebar({ onSearch }: { onSearch: () => void }) {
@@ -207,6 +240,7 @@ function Sidebar({ onSearch }: { onSearch: () => void }) {
   const { data: projects = [] } = useProjects();
   const { data: ws } = useWorkspace();
   const { data: count } = useNotificationCount();
+  useFavicon(ws?.logoUrl);
   const [dark, setDark] = useDarkMode();
   const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
     try {
@@ -228,23 +262,30 @@ function Sidebar({ onSearch }: { onSearch: () => void }) {
   const user = me?.user;
 
   return (
-    <nav className="flex w-60 shrink-0 flex-col border-r border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/60">
-      <div className="flex items-center gap-2 px-3 py-3">
-        <div className="flex size-6 items-center justify-center rounded-md bg-brand-600 text-xs font-bold text-white">{(ws?.name ?? 'T')[0]}</div>
-        <div className="flex-1 truncate font-semibold">{ws?.name ?? 'Tasklane'}</div>
-        <button onClick={() => setDark(!dark)} className="rounded p-1 text-zinc-500 hover:bg-zinc-200 dark:hover:bg-zinc-800" title="Toggle theme">
-          {dark ? <Sun className="size-4" /> : <Moon className="size-4" />}
+    <nav className="flex w-[270px] shrink-0 flex-col border-r border-zinc-200 bg-zinc-50 dark:border-zinc-800 dark:bg-zinc-900/60">
+      {/* Same 56 px as the page headers, so the two bottom borders form one line across the window. */}
+      <div className="flex h-14 shrink-0 items-center gap-2 border-b border-zinc-200 px-3 dark:border-zinc-800">
+        <Link to="/" className="flex min-w-0 flex-1 items-center gap-2 rounded-md" title="Home">
+          {ws?.logoUrl ? (
+            <img src={ws.logoUrl} alt="" className="size-[38px] shrink-0 rounded-lg object-contain" />
+          ) : (
+            <LogoMark className="size-[38px]" />
+          )}
+          <div className="truncate text-base font-semibold">{ws?.name ?? 'Tasklane'}</div>
+        </Link>
+        <button onClick={() => setDark(!dark)} className="rounded-md p-2 text-zinc-500 hover:bg-zinc-200 dark:text-zinc-400 dark:hover:bg-zinc-800" title="Toggle theme">
+          {dark ? <Sun className="size-[18px]" /> : <Moon className="size-[18px]" />}
         </button>
       </div>
-      <div className="flex gap-1.5 px-3 pb-2">
-        <button onClick={() => openCreateIssue()} className="flex flex-1 items-center gap-1.5 rounded-md border border-zinc-200 bg-white px-2 py-1.5 text-[13px] font-medium shadow-sm hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900">
+      <div className="flex gap-1.5 px-3 pb-2 pt-3">
+        <button onClick={() => openCreateIssue()} className="flex flex-1 cursor-pointer items-center gap-1.5 rounded-md border border-zinc-200 bg-white px-2 py-1.5 text-[13px] font-medium shadow-sm hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800">
           <Plus className="size-4" /> New issue <kbd className="ml-auto rounded border border-zinc-200 px-1 font-sans text-[10px] leading-4 text-zinc-400 dark:border-zinc-700">C</kbd>
         </button>
-        <button onClick={onSearch} className="rounded-md border border-zinc-200 bg-white px-2 shadow-sm hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900" title="Search (⌘K)">
+        <button onClick={onSearch} className="cursor-pointer rounded-md border border-zinc-200 bg-white px-2 shadow-sm hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:hover:bg-zinc-800" title="Search (⌘K)">
           <Search className="size-4 text-zinc-500" />
         </button>
       </div>
-      <div className="flex-1 space-y-0.5 overflow-y-auto px-2 pb-4 scrollbar-thin">
+      <div className="flex-1 space-y-0.5 overflow-y-auto px-3 pb-4 scrollbar-thin">
         <NavItem to="/" end icon={<Home className="size-4" />}>Home</NavItem>
         <NavItem to="/inbox" icon={<Inbox className="size-4" />} badge={count?.unread}>Inbox</NavItem>
         <NavItem to="/my-issues" icon={<ListTodo className="size-4" />}>My issues</NavItem>
@@ -265,12 +306,9 @@ function Sidebar({ onSearch }: { onSearch: () => void }) {
           const sources = p.source_project_ids?.map((id) => projects.find((x) => x.id === id)).filter((x): x is Project => !!x);
           return (
             <div key={p.id}>
-              <button onClick={() => toggle(p.key)} className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-[13px] hover:bg-zinc-200/60 dark:hover:bg-zinc-800">
-                {sources && !p.icon ? (
-                  <AggregateBadge sources={sources} />
-                ) : (
-                  <ProjectIcon project={p} size={20} />
-                )}
+              <button onClick={() => toggle(p.key)} className="flex w-full cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-[13px] hover:bg-zinc-200/60 dark:hover:bg-zinc-800">
+                {/* A combined board shows the icons of the projects it combines, overlapping like chips (as in its page titles). */}
+                {sources ? <ProjectIconStack projects={sources} size={20} max={3} ringClassName="ring-zinc-50 dark:ring-zinc-900" /> : <ProjectIcon project={p} size={20} />}
                 <span className="flex-1 truncate text-left">{p.name}</span>
                 {open ? <ChevronDown className="size-3.5 text-zinc-400" /> : <ChevronRight className="size-3.5 text-zinc-400" />}
               </button>
@@ -282,9 +320,8 @@ function Sidebar({ onSearch }: { onSearch: () => void }) {
       </div>
       <div className="flex items-center gap-2 border-t border-zinc-200 px-3 py-2 dark:border-zinc-800">
         <NavLink to="/settings/profile" className="flex min-w-0 flex-1 items-center gap-2 text-[13px]">
-          <span className="flex size-6 items-center justify-center rounded-full text-[10px] font-semibold text-white" style={{ background: user?.color }}>
-            {user?.name.split(' ').map((s) => s[0]).slice(0, 2).join('')}
-          </span>
+          {/* The shared Avatar: Google profile photo when there is one, initials on the chosen colour otherwise. */}
+          <Avatar user={user} size={24} />
           <span className="truncate">{user?.name}</span>
         </NavLink>
         <NavLink to="/settings" className="rounded p-1 text-zinc-500 hover:bg-zinc-200 dark:hover:bg-zinc-800" title="Settings">
@@ -311,7 +348,7 @@ function ProjectNav({ p }: { p: Project }) {
     <div className="ml-4 space-y-0.5 border-l border-zinc-200 pl-2 dark:border-zinc-800">
       <NavItem to={`${base}/issues`} icon={<LayoutGrid className="size-3.5" />}>Issues</NavItem>
       <NavItem to={`${base}/cycles`} icon={<RefreshCcw className="size-3.5" />}>Sprints</NavItem>
-      <NavItem to={`${base}/epics`} icon={<Layers3 className="size-3.5" />}>Epics</NavItem>
+      <NavItem to={`${base}/epics`} icon={<Zap className="size-3.5" />}>Epics</NavItem>
       <NavItem to={`${base}/pages`} icon={<FileText className="size-3.5" />}>Pages</NavItem>
       {!!p.intake_enabled && <NavItem to={`${base}/intake`} icon={<Tray className="size-3.5" />}>Intake</NavItem>}
       <NavItem to={`${base}/analytics`} icon={<BarChart3 className="size-3.5" />}>Analytics</NavItem>
@@ -321,22 +358,11 @@ function ProjectNav({ p }: { p: Project }) {
   );
 }
 
-/** Stacked colour tiles of an aggregated board's projects. */
-function AggregateBadge({ sources }: { sources: Project[] }) {
-  return (
-    <span className="relative size-5 shrink-0" title={sources.map((s) => s.name).join(' + ')}>
-      {sources.slice(0, 3).map((s, i) => (
-        <span key={s.id} className="absolute size-3.5 rounded-[3px] ring-2 ring-zinc-50 dark:ring-zinc-900" style={{ background: s.color, left: i * 3, top: i * 3, zIndex: 3 - i }} />
-      ))}
-    </span>
-  );
-}
-
 function AggregateNav({ p, sources }: { p: Project; sources: Project[] }) {
   const base = `/p/${p.key}`;
   return (
     <div className="ml-4 space-y-0.5 border-l border-zinc-200 pl-2 dark:border-zinc-800">
-      <NavItem to={`${base}/cycles`} icon={<Kanban className="size-3.5" />}>Sprint board</NavItem>
+      {/* One entry: the Issues page's layouts are the backlog (List), the sprint board (Board) and the rest. */}
       <NavItem to={`${base}/issues`} icon={<LayoutGrid className="size-3.5" />}>Issues</NavItem>
       <div className="px-2 pb-0.5 pt-1.5 text-[10px] font-semibold uppercase tracking-wide text-zinc-400">Combines</div>
       {sources.map((s) => (

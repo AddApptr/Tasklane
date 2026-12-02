@@ -61,14 +61,25 @@ token there, since Desktop does not expand `${…}`).
 |---|---|
 | `list_projects` | Projects you can see |
 | `get_project` | States/workflow, issue types, labels, sprints, members |
-| `search_issues` | Filter by project, text, assignee (`me`), state category, labels, sprint |
-| `get_issue` | Full issue: description, properties, sub-issues, links, comments, Claude runs |
+| `search_issues` | Filter by project, text, assignee (`me`), state category, labels, sprint, completion date (`completed_from` / `completed_to`, YYYY-MM-DD); rows carry `created_at`, `updated_at`, `completed_at`; `order: rank` returns the manual order, numbered |
+| `completed_report` | Everything completed in a month (`november`, `2026-11`, `last month`) or date range, per developer with issue count and story points, plus overall and per-project totals; archived issues included |
+| `get_issue` | Full issue: description, properties, created/updated/completed timestamps, state history, sub-issues, links, comments, Claude runs |
 | `create_issue` / `update_issue` | Accepts names: type `Bug`, state `In Review`, labels, assignee emails, parent key, sprint `active` |
+| `link_issues` / `unlink_issues` | Relate two issues, also across projects: `relates`, `blocks`, `blocked_by`, `duplicates`, `duplicated_by`; shown on both issues, linking twice is harmless. `create_issue` takes `links` too |
+| `list_link_types` | The relation types and the label each side shows |
 | `transition_issue` | Move by state name or category (`done`, `in progress`) |
+| `move_issue` / `reorder_issues` | Manual order: place one issue before/after another, or put a list of keys into exactly that order in one call |
 | `add_comment` | Markdown comment, `@handle` mentions |
 | `list_cycles` / `get_active_sprint` | Sprints, and the active sprint grouped by state with points |
 | `run_claude` / `get_claude_run` | Hand an issue to server-side Claude and poll the run |
 | `log_work` | Log time on an issue |
+| `list_repos` / `list_branches` | Forgejo repositories and their branches |
+| `create_branch` | Create the issue's feature branch on Forgejo (`feature/<KEY>-<slug>` from the repo's default branch, unless told otherwise) and link it |
+| `link_branch` | Link an existing branch (and PRs from it) to an issue |
+
+`get_issue` also returns the issue's **development** section: Forgejo branches, commits and pull requests that
+mention the key (see [forgejo.md](forgejo.md)). Claude can check it before creating a branch, so "start CORE-977"
+reuses the branch someone already pushed instead of making a second one.
 
 ## 2b. Remote connector: claude.ai, Claude in Slack, mobile
 

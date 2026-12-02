@@ -30,7 +30,7 @@ export function IntakePage() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-3 border-b border-zinc-200 px-4 dark:border-zinc-800">
+      <div className="flex h-14 shrink-0 items-center gap-3 border-b border-zinc-200 px-4 dark:border-zinc-800">
         <Tray className="size-4 text-zinc-500" />
         <span className="font-medium">Intake</span>
         <span className="text-sm text-zinc-500">{project?.name}</span>
@@ -117,7 +117,7 @@ function IntakeDetail({ issue, canTriage }: { issue: Issue; canTriage: boolean }
   if (!project) return null;
   const openStates = project.states.filter((s) => s.category !== 'completed' && s.category !== 'cancelled');
   return (
-    <div className="w-full max-w-4xl px-6 py-6 lg:px-8">
+    <div className="w-full px-6 py-6 lg:px-8">
       <div className="mb-2 flex items-center gap-2 text-xs text-zinc-500">
         {issue.key}
         {issue.intake_source && <SourceBadge source={issue.intake_source} />}

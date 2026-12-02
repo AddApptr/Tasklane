@@ -1,6 +1,6 @@
 import { all, get, id, insert, now, run, tx, update } from '../db.ts';
 import { bus } from '../events.ts';
-import { emailNotification } from './email.ts';
+import { emailNotification, textDiff, type EmailDetail } from './email.ts';
 import { HttpError, type User } from '../auth.ts';
 
 export const PRIORITIES = ['urgent', 'high', 'medium', 'low', 'none'] as const;
@@ -30,6 +30,8 @@ export interface IssueRow {
   created_at: string;
   updated_at: string;
   completed_at: string | null;
+  /** Epics only: their colour (#rrggbb); NULL = derived from the id. */
+  color: string | null;
 }
 
 export interface ProjectRow {
@@ -60,6 +62,14 @@ export interface ProjectRow {
   source_project_ids: string | null;
   icon: string | null;
   background: string | null;
+  /** Forgejo: repo suggested by "Create branch" (owner/name), and the state an issue moves to when its PR opens/merges/closes. */
+  dev_repo: string | null;
+  dev_sync_states: number;
+  dev_state_pr_opened_id: string | null;
+  dev_state_pr_merged_id: string | null;
+  dev_state_pr_closed_id: string | null;
+  /** Review newly opened pull requests with Claude (on the PR author's seat). */
+  dev_claude_review: number;
   created_at: string;
 }
 
@@ -83,6 +93,15 @@ export const DEFAULT_TYPES = [
 export function seedProject(projectId: string) {
   DEFAULT_STATES.forEach((s, i) => insert('states', { id: id(), project_id: projectId, ...s, position: i }));
   DEFAULT_TYPES.forEach((t, i) => insert('issue_types', { id: id(), project_id: projectId, ...t, position: i }));
+  // Forgejo PR → state mapping by name (no "Pending" state by default, so merges don't move issues until one is set).
+  run(
+    `UPDATE projects SET
+       dev_state_pr_opened_id = (SELECT id FROM states WHERE project_id = $p AND name = 'In Review' COLLATE NOCASE LIMIT 1),
+       dev_state_pr_merged_id = (SELECT id FROM states WHERE project_id = $p AND name = 'Pending' COLLATE NOCASE LIMIT 1),
+       dev_state_pr_closed_id = (SELECT id FROM states WHERE project_id = $p AND name = 'In Progress' COLLATE NOCASE LIMIT 1)
+     WHERE id = $p`,
+    { p: projectId },
+  );
 }
 
 export function getProject(idOrKey: string): ProjectRow | undefined {
@@ -104,7 +123,10 @@ export interface IssueDTO extends IssueRow {
   assignee_ids: string[];
   label_ids: string[];
   module_ids: string[];
-  parent: { id: string; key: string; title: string } | null;
+  /** The parent issue; `is_epic` and `color` say whether (and how) to show it as the issue's epic. */
+  parent: { id: string; key: string; title: string; is_epic: number; color: string | null } | null;
+  /** When the parent is not an epic: the nearest epic up the parent chain (e.g. a task under a sub-task of a story), else null. */
+  inherited_epic: { id: string; key: string; title: string; color: string | null } | null;
   sub_issues: { total: number; done: number };
 }
 
@@ -128,7 +150,7 @@ export function hydrate(rows: IssueRow[]): IssueDTO[] {
     `SELECT i.parent_id, COUNT(*) AS total,
             SUM(CASE WHEN s.category IN ('completed','cancelled') THEN 1 ELSE 0 END) AS done
        FROM issues i JOIN states s ON s.id = i.state_id
-      WHERE i.parent_id IN (${ph}) GROUP BY i.parent_id`,
+      WHERE i.parent_id IN (${ph}) AND i.archived_at IS NULL GROUP BY i.parent_id`,
     ids,
   );
   const projectIds = [...new Set(rows.map((r) => r.project_id))];
@@ -143,11 +165,30 @@ export function hydrate(rows: IssueRow[]): IssueDTO[] {
   const parentIds = [...new Set(rows.map((r) => r.parent_id).filter(Boolean))] as string[];
   const parents = new Map(
     parentIds.length
-      ? all<{ id: string; number: number; title: string; key: string }>(
-          `SELECT i.id, i.title, p.key || '-' || i.number AS key FROM issues i JOIN projects p ON p.id = i.project_id
+      ? all<{ id: string; title: string; key: string; is_epic: number | null; color: string | null }>(
+          `SELECT i.id, i.title, p.key || '-' || i.number AS key, t.is_epic, i.color FROM issues i JOIN projects p ON p.id = i.project_id
+            LEFT JOIN issue_types t ON t.id = i.type_id
             WHERE i.id IN (${parentIds.map(() => '?').join(',')})`,
           parentIds,
-        ).map((p) => [p.id, { id: p.id, key: p.key, title: p.title }])
+        ).map((p) => [p.id, { id: p.id, key: p.key, title: p.title, is_epic: p.is_epic ?? 0, color: p.color }])
+      : [],
+  );
+  // Parents that are not epics: walk up their chain (at most 10 levels, so a cycle cannot loop) to the nearest epic.
+  const plainParents = parentIds.filter((id) => !parents.get(id)?.is_epic);
+  const inherited = new Map(
+    plainParents.length
+      ? all<{ start: string; id: string; title: string; key: string; color: string | null }>(
+          `WITH RECURSIVE up(start, id, depth) AS (
+             SELECT i.id, i.parent_id, 1 FROM issues i WHERE i.id IN (${plainParents.map(() => '?').join(',')}) AND i.parent_id IS NOT NULL
+             UNION ALL
+             SELECT up.start, i.parent_id, up.depth + 1 FROM up JOIN issues i ON i.id = up.id LEFT JOIN issue_types t ON t.id = i.type_id
+              WHERE COALESCE(t.is_epic, 0) = 0 AND i.parent_id IS NOT NULL AND up.depth < 10
+           )
+           SELECT up.start, i.id, i.title, p.key || '-' || i.number AS key, i.color
+             FROM up JOIN issues i ON i.id = up.id JOIN projects p ON p.id = i.project_id JOIN issue_types t ON t.id = i.type_id
+            WHERE t.is_epic = 1 ORDER BY up.depth DESC`,
+          plainParents,
+        ).map((e) => [e.start, { id: e.id, key: e.key, title: e.title, color: e.color }])
       : [],
   );
   const group = <T extends { issue_id: string }>(list: T[], pick: (t: T) => string) => {
@@ -171,6 +212,7 @@ export function hydrate(rows: IssueRow[]): IssueDTO[] {
       label_ids: lMap.get(r.id) ?? [],
       module_ids: mMap.get(r.id) ?? [],
       parent: r.parent_id ? (parents.get(r.parent_id) ?? null) : null,
+      inherited_epic: r.parent_id ? (inherited.get(r.parent_id) ?? null) : null,
       sub_issues: sMap.get(r.id) ?? { total: 0, done: 0 },
     };
   });
@@ -205,9 +247,8 @@ export interface IssueFilter {
   typeIds?: string[];
   priorities?: string[];
   cycleId?: string | 'none' | 'active';
-  moduleId?: string;
-  /** any of these epics; 'none' = issues in no epic */
-  moduleIds?: string[];
+  /** children of any of these epic issues; 'none' = issues whose parent is not an epic */
+  epicIds?: string[];
   /** state names, matched case-insensitively (works across projects) */
   stateNames?: string[];
   /** label names, matched case-insensitively (works across projects) */
@@ -226,14 +267,14 @@ export interface IssueFilter {
   parentId?: string | 'none';
   /** default: only accepted (non-intake) issues; 'pending' etc. for the triage queue; 'all' for everything */
   intake?: string;
-  /** default false: archived issues are hidden */
-  archived?: boolean;
+  /** default false: archived issues are hidden; true: only archived; 'all': both */
+  archived?: boolean | 'all';
   /** issues overlapping a date window (calendar / timeline) */
   from?: string;
   to?: string;
   q?: string;
   updatedSince?: string;
-  orderBy?: 'position' | 'updated' | 'created' | 'priority';
+  orderBy?: 'position' | 'updated' | 'created' | 'completed' | 'priority';
   limit?: number;
   offset?: number;
 }
@@ -278,18 +319,15 @@ export function listIssues(f: IssueFilter): IssueRow[] {
     where.push('i.id IN (SELECT issue_id FROM issue_watchers WHERE user_id = ?)');
     p.push(f.watcherId);
   }
-  if (f.moduleId) {
-    where.push('i.id IN (SELECT issue_id FROM issue_modules WHERE module_id = ?)');
-    p.push(f.moduleId);
-  }
-  if (f.moduleIds?.length) {
-    const ids = f.moduleIds.filter((m) => m !== 'none');
+  if (f.epicIds?.length) {
+    const ids = f.epicIds.filter((m) => m !== 'none');
     const parts: string[] = [];
     if (ids.length) {
-      parts.push(`i.id IN (SELECT issue_id FROM issue_modules WHERE module_id IN (${ids.map(() => '?').join(',')}))`);
+      parts.push(`i.parent_id IN (${ids.map(() => '?').join(',')})`);
       p.push(...ids);
     }
-    if (f.moduleIds.includes('none')) parts.push('i.id NOT IN (SELECT issue_id FROM issue_modules)');
+    if (f.epicIds.includes('none'))
+      parts.push('NOT EXISTS (SELECT 1 FROM issues pe JOIN issue_types pt ON pt.id = pe.type_id WHERE pe.id = i.parent_id AND pt.is_epic = 1)');
     where.push(`(${parts.join(' OR ')})`);
   }
   if (f.stateNames?.length) {
@@ -334,7 +372,7 @@ export function listIssues(f: IssueFilter): IssueRow[] {
   } else {
     where.push(`(i.intake_status IS NULL OR i.intake_status = 'accepted')`);
   }
-  where.push(f.archived ? 'i.archived_at IS NOT NULL' : 'i.archived_at IS NULL');
+  if (f.archived !== 'all') where.push(f.archived ? 'i.archived_at IS NOT NULL' : 'i.archived_at IS NULL');
   if (f.from) {
     where.push('COALESCE(i.due_date, i.start_date) >= ?');
     p.push(f.from);
@@ -370,6 +408,8 @@ export function listIssues(f: IssueFilter): IssueRow[] {
     position: 'i.position ASC, i.number DESC',
     updated: 'i.updated_at DESC',
     created: 'i.created_at DESC',
+    // id breaks ties (bulk transitions, imports share one timestamp) so offset paging neither repeats nor skips rows.
+    completed: 'i.completed_at IS NULL, i.completed_at DESC, i.id',
     priority: `CASE i.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END, i.position`,
   }[f.orderBy ?? 'position'];
   const sql = `SELECT i.* FROM issues i JOIN states s ON s.id = i.state_id JOIN projects pr ON pr.id = i.project_id
@@ -398,6 +438,7 @@ export interface IssueInput {
   reporter_id?: string | null;
   external_key?: string | null;
   created_at?: string;
+  color?: string | null;
 }
 
 function validateRefs(projectId: string, input: IssueInput) {
@@ -415,8 +456,8 @@ function validateRefs(projectId: string, input: IssueInput) {
     if (!get('SELECT 1 FROM users WHERE id = ?', [u])) throw new HttpError(400, 'Unknown assignee');
 }
 
-const isClosedState = (stateId: string) =>
-  ['completed', 'cancelled'].includes(get<{ category: string }>('SELECT category FROM states WHERE id = ?', [stateId])?.category ?? '');
+const stateCategory = (stateId: string) => get<{ category: string }>('SELECT category FROM states WHERE id = ?', [stateId])?.category ?? '';
+const isClosedState = (stateId: string) => ['completed', 'cancelled'].includes(stateCategory(stateId));
 
 export function createIssue(actor: User | null, projectId: string, input: IssueInput & { title: string }, opts: { silent?: boolean } = {}) {
   const target = requireProject(projectId);
@@ -461,6 +502,7 @@ export function createIssue(actor: User | null, projectId: string, input: IssueI
       created_at: ts,
       updated_at: ts,
       completed_at: isClosedState(stateId) ? ts : null,
+      color: input.color ?? null,
     };
     insert('issues', row);
     for (const u of new Set(input.assignee_ids ?? [])) insert('issue_assignees', { issue_id: row.id, user_id: u });
@@ -479,6 +521,7 @@ export function createIssue(actor: User | null, projectId: string, input: IssueI
       actor,
       'assigned',
       `${actor?.name ?? 'Someone'} assigned you ${key}: ${issue.title}`,
+      { action: `${actor?.name ?? 'Someone'} assigned this issue to you` },
     );
     bus.publish({ type: 'issue.created', projectId, issueId: issue.id, actorId: actor?.id ?? null });
   }
@@ -489,7 +532,7 @@ export function watch(issueId: string, userId: string) {
   run('INSERT OR IGNORE INTO issue_watchers (issue_id, user_id) VALUES (?, ?)', [issueId, userId]);
 }
 
-const SCALAR_FIELDS = ['title', 'description', 'type_id', 'state_id', 'priority', 'estimate', 'parent_id', 'cycle_id', 'start_date', 'due_date', 'position', 'intake_status'] as const;
+const SCALAR_FIELDS = ['title', 'description', 'type_id', 'state_id', 'priority', 'estimate', 'parent_id', 'cycle_id', 'start_date', 'due_date', 'position', 'intake_status', 'color'] as const;
 
 export function updateIssue(actor: User | null, issue: IssueRow, input: IssueInput) {
   validateRefs(issue.project_id, input);
@@ -506,8 +549,11 @@ export function updateIssue(actor: User | null, issue: IssueRow, input: IssueInp
   let addedAssignees: string[] = [];
   tx(() => {
     if (patch.state_id) {
+      // completed_at is when the issue last entered its current category: moving between two Done states keeps it,
+      // but Cancelled → Done (or back) starts a new date, so monthly reports put the issue where it was finished.
       const closed = isClosedState(patch.state_id);
-      patch.completed_at = closed ? (issue.completed_at ?? now()) : null;
+      const sameCategory = stateCategory(patch.state_id) === stateCategory(issue.state_id);
+      patch.completed_at = closed ? (sameCategory && issue.completed_at ? issue.completed_at : now()) : null;
     }
     if (Object.keys(patch).length) update('issues', issue.id, { ...patch, updated_at: now() });
     if (input.assignee_ids) {
@@ -553,23 +599,91 @@ export function updateIssue(actor: User | null, issue: IssueRow, input: IssueInp
     const key = issueKey(issue);
     const title = input.title ?? issue.title;
     if (addedAssignees.length)
-      notify(addedAssignees.filter((u) => u !== actor?.id), issue.id, actor, 'assigned', `${actor?.name ?? 'Someone'} assigned you ${key}: ${title}`);
+      notify(addedAssignees.filter((u) => u !== actor?.id), issue.id, actor, 'assigned', `${actor?.name ?? 'Someone'} assigned you ${key}: ${title}`, {
+        action: `${actor?.name ?? 'Someone'} assigned this issue to you`,
+      });
     // Like Jira's "Issue updated" event: every watcher (reporter, assignees, commenters, explicit watchers) hears about
     // edits. A status change keeps its own kind; other edits in the same save ride along in that one message.
     const who = actor?.name ?? 'Someone';
-    const others = describeChanges(changes.filter((c) => c.field !== 'state_id' && c.field !== 'intake_status'));
+    const otherChanges = changes.filter((c) => c.field !== 'state_id' && c.field !== 'intake_status');
+    const others = describeChanges(otherChanges);
+    const lines = changeLines(otherChanges);
+    // "Description: edited" alone says nothing; the email also lists the lines that were removed and added.
+    const desc = changes.find((c) => c.field === 'description');
+    const diff = (desc && textDiff('Description changes', desc.old ?? '', desc.new ?? '')) || undefined;
     const stateChange = changes.find((c) => c.field === 'state_id');
     if (stateChange) {
-      const st = get<{ name: string }>('SELECT name FROM states WHERE id = ?', [stateChange.new])!;
+      const stateName = (sid: string | null) => get<{ name: string }>('SELECT name FROM states WHERE id = ?', [sid])?.name ?? '?';
+      const st = { name: stateName(stateChange.new) };
       const extra = others.length ? `\nAlso changed: ${others.join('; ')}` : '';
-      notifyWatchers(issue.id, actor, 'state', `${who} moved ${key} to ${st.name}${extra}`, addedAssignees);
+      notifyWatchers(issue.id, actor, 'state', `${who} moved ${key} to ${st.name}${extra}`, addedAssignees, {
+        action: `${who} changed the status`,
+        lines: [{ label: 'Status', from: stateName(stateChange.old), value: st.name }, ...lines],
+        diff,
+      });
     } else if (others.length) {
       // Newly added assignees already got an "assigned" notification for this save.
-      notifyWatchers(issue.id, actor, 'updated', `${who} updated ${key}:\n${others.map((o) => `• ${o}`).join('\n')}`, addedAssignees);
+      notifyWatchers(issue.id, actor, 'updated', `${who} updated ${key}:\n${others.map((o) => `• ${o}`).join('\n')}`, addedAssignees, {
+        action: `${who} updated this issue`,
+        lines,
+        diff,
+      });
     }
     bus.publish({ type: 'issue.updated', projectId: issue.project_id, issueId: issue.id, actorId: actor?.id ?? null, changes });
   }
   return get<IssueRow>('SELECT * FROM issues WHERE id = ?', [issue.id])!;
+}
+
+/**
+ * Put the given issues of one project into exactly this order, without disturbing anything else: the listed issues
+ * trade the manual-order slots (positions) they already hold among themselves, so issues that are not listed keep
+ * their place relative to the block. Tied positions are spread first, otherwise the tie-break (newest first) would
+ * decide the order instead of the caller. Returns how many issues actually moved.
+ *
+ * Ordering is not an edit: no activity, no watcher notification and no updated_at bump, like a board drag.
+ */
+export function reorderIssues(actor: User | null, projectId: string, orderedIds: string[]): number {
+  if (new Set(orderedIds).size !== orderedIds.length) throw new HttpError(400, 'An issue is listed more than once');
+  if (orderedIds.length < 2) return 0;
+  const moved: string[] = [];
+  tx(() => {
+    const rows = new Map<string, number>();
+    // Chunked so a whole backlog stays below SQLite's bound-parameter limit.
+    for (let i = 0; i < orderedIds.length; i += 500) {
+      const chunk = orderedIds.slice(i, i + 500);
+      for (const r of all<{ id: string; position: number }>(`SELECT id, position FROM issues WHERE project_id = ? AND id IN (${chunk.map(() => '?').join(',')})`, [projectId, ...chunk]))
+        rows.set(r.id, r.position);
+    }
+    if (rows.size !== orderedIds.length) throw new HttpError(400, 'All issues must belong to the same project');
+    const slots = [...rows.values()].sort((a, b) => a - b);
+    for (let i = 0; i < slots.length; ) {
+      let j = i + 1;
+      while (j < slots.length && slots[j] === slots[i]) j++;
+      const step = ((j < slots.length ? slots[j] : slots[i] + (j - i)) - slots[i]) / (j - i);
+      for (let k = 1; k < j - i; k++) slots[i + k] = slots[i] + k * step;
+      i = j;
+    }
+    orderedIds.forEach((iid, n) => {
+      if (rows.get(iid) === slots[n]) return;
+      run('UPDATE issues SET position = ? WHERE id = ?', [slots[n], iid]);
+      moved.push(iid);
+    });
+  });
+  for (const iid of moved) bus.publish({ type: 'issue.updated', projectId, issueId: iid, actorId: actor?.id ?? null, changes: [] });
+  return moved.length;
+}
+
+/** Move one issue directly before or after another issue of the same project in the manual order. */
+export function placeIssue(actor: User | null, issue: IssueRow, anchor: IssueRow, where: 'before' | 'after'): number {
+  if (anchor.project_id !== issue.project_id) throw new HttpError(400, 'Both issues must be in the same project');
+  if (anchor.id === issue.id) throw new HttpError(400, 'An issue cannot be placed relative to itself');
+  // The whole project in display order; slotting the issue in next to its anchor there is right for every view
+  // (backlog, a sprint, a board column), since they all sort by the same position.
+  const order = all<{ id: string }>('SELECT id FROM issues WHERE project_id = ? ORDER BY position ASC, number DESC', [issue.project_id])
+    .map((r) => r.id)
+    .filter((x) => x !== issue.id);
+  order.splice(order.indexOf(anchor.id) + (where === 'after' ? 1 : 0), 0, issue.id);
+  return reorderIssues(actor, issue.project_id, order);
 }
 
 const str = (v: any) => (v === null || v === undefined ? null : String(v));
@@ -616,16 +730,115 @@ function displayValue(field: string, v: string | null): string {
   }
 }
 
-/** Human-readable "Priority: high → urgent" lines for notification messages. */
-export function describeChanges(changes: { field: string; old: string | null; new: string | null }[]): string[] {
+/** The UI calls an issue's parent its "Epic" when that parent is one; messages follow. */
+const isEpicIssue = (issueId: string | null) => !!issueId && !!get('SELECT 1 FROM issues i JOIN issue_types t ON t.id = i.type_id WHERE i.id = ? AND t.is_epic = 1', [issueId]);
+
+/** One `{ label, from, value }` per notifiable change, with ids resolved to names. The email shows each on its own line. */
+export function changeLines(changes: { field: string; old: string | null; new: string | null }[]): NonNullable<EmailDetail['lines']> {
   return changes
     .filter((c) => FIELD_LABEL[c.field])
-    .map((c) => (c.field === 'description' ? 'Description edited' : `${FIELD_LABEL[c.field]}: ${displayValue(c.field, c.old)} → ${displayValue(c.field, c.new)}`));
+    .map((c) =>
+      c.field === 'description'
+        ? { label: FIELD_LABEL[c.field], value: 'edited' }
+        : { label: c.field === 'parent_id' && isEpicIssue(c.new ?? c.old) ? 'Epic' : FIELD_LABEL[c.field], from: displayValue(c.field, c.old), value: displayValue(c.field, c.new) },
+    );
+}
+
+/** Human-readable "Priority: high → urgent" lines for notification messages. */
+export function describeChanges(changes: { field: string; old: string | null; new: string | null }[]): string[] {
+  return changeLines(changes).map((l) => (l.from === undefined ? `${l.label} ${l.value}` : `${l.label}: ${l.from} → ${l.value}`));
 }
 
 export function deleteIssue(actor: User, issue: IssueRow) {
   run('DELETE FROM issues WHERE id = ?', [issue.id]);
   bus.publish({ type: 'issue.deleted', projectId: issue.project_id, issueId: issue.id, actorId: actor.id });
+}
+
+/**
+ * Move an issue to another project: it is re-created there under a new key and the old one is deleted. State, type
+ * and labels are matched by name (state falls back to the same category, type to the same kind); the sprint and
+ * modules belong to the old project and are dropped. Everything hanging off the issue comes along: comments,
+ * activity, attachments, worklogs, watchers, links, Claude runs, dev links and inbox entries. Its parent (an epic can
+ * live in any project) is kept, and its children now point at the new issue.
+ */
+function moveOne(actor: User, issue: IssueRow, target: ProjectRow): { created: IssueRow; oldKey: string } {
+  const state = get<{ name: string; category: string }>('SELECT name, category FROM states WHERE id = ?', [issue.state_id])!;
+  const type = issue.type_id ? get<{ name: string; is_epic: number; is_subtask: number }>('SELECT name, is_epic, is_subtask FROM issue_types WHERE id = ?', [issue.type_id]) : undefined;
+  const typeId = type
+    ? (get<{ id: string }>('SELECT id FROM issue_types WHERE project_id = ? AND name = ? COLLATE NOCASE LIMIT 1', [target.id, type.name])?.id ??
+      get<{ id: string }>('SELECT id FROM issue_types WHERE project_id = ? AND is_epic = ? AND is_subtask = ? ORDER BY position LIMIT 1', [target.id, type.is_epic, type.is_subtask])?.id)
+    : undefined;
+  // Falling back to the default type would quietly turn an epic into a plain issue (and drop it from its issues).
+  if (type?.is_epic && !typeId) throw new HttpError(400, `${target.name} has no epic type, so ${issueKey(issue)} cannot move there as an epic`);
+  const labels = all<{ name: string }>('SELECT l.name FROM issue_labels il JOIN labels l ON l.id = il.label_id WHERE il.issue_id = ?', [issue.id]).map((l) => l.name);
+  const oldKey = issueKey(issue);
+  const created = tx(() => {
+    const created = createIssue(
+      actor,
+      target.id,
+      {
+        title: issue.title,
+        description: issue.description,
+        priority: issue.priority,
+        estimate: issue.estimate,
+        start_date: issue.start_date,
+        due_date: issue.due_date,
+        parent_id: issue.parent_id,
+        color: issue.color,
+        state_id:
+          get<{ id: string }>('SELECT id FROM states WHERE project_id = ? AND name = ? COLLATE NOCASE LIMIT 1', [target.id, state.name])?.id ??
+          get<{ id: string }>('SELECT id FROM states WHERE project_id = ? AND category = ? ORDER BY position LIMIT 1', [target.id, state.category])?.id,
+        // No type stays no type; a type without a match in the target becomes the target's default type.
+        type_id: type ? (typeId ?? undefined) : null,
+        assignee_ids: all<{ user_id: string }>('SELECT user_id FROM issue_assignees WHERE issue_id = ?', [issue.id]).map((a) => a.user_id),
+        label_ids: labels.map((n) => get<{ id: string }>('SELECT id FROM labels WHERE project_id = ? AND name = ? COLLATE NOCASE', [target.id, n])?.id).filter(Boolean) as string[],
+        reporter_id: issue.reporter_id,
+        created_at: issue.created_at,
+      },
+      { silent: true },
+    );
+    const [from, to] = [issue.id, created.id];
+    for (const table of ['comments', 'activities', 'attachments', 'worklogs', 'notifications', 'claude_runs']) run(`UPDATE ${table} SET issue_id = ? WHERE issue_id = ?`, [to, from]);
+    // Tables with a uniqueness the new issue may already satisfy (createIssue adds watchers): keep the existing row.
+    run('UPDATE OR IGNORE issue_watchers SET issue_id = ? WHERE issue_id = ?', [to, from]);
+    run('UPDATE OR IGNORE dev_links SET issue_id = ? WHERE issue_id = ?', [to, from]);
+    run('UPDATE OR IGNORE issue_links SET source_id = ? WHERE source_id = ?', [to, from]);
+    run('UPDATE OR IGNORE issue_links SET target_id = ? WHERE target_id = ?', [to, from]);
+    run('UPDATE issues SET parent_id = ? WHERE parent_id = ?', [to, from]);
+    run('UPDATE issues SET archived_at = ?, completed_at = ?, updated_at = ? WHERE id = ?', [issue.archived_at, issue.completed_at ?? created.completed_at, now(), to]);
+    insert('activities', { id: id(), issue_id: to, actor_id: actor.id, field: 'project', old_value: oldKey, new_value: `${target.key}-${created.number}`, created_at: now() });
+    run('DELETE FROM issues WHERE id = ?', [from]);
+    return get<IssueRow>('SELECT * FROM issues WHERE id = ?', [to])!;
+  });
+  return { created, oldKey };
+}
+
+/**
+ * Move issues to another project, all or none: every move runs in one transaction, so a failure (say, an epic and a
+ * project without an epic type) leaves every issue where it was. Issues already in the target are left alone.
+ * Comments, notifications and live events follow once everything is committed. Returns the issues as they are after
+ * all the moves, in the given order (a child moved before its epic points at the epic's new row).
+ */
+export function moveIssues(actor: User, issues: IssueRow[], target: ProjectRow): IssueRow[] {
+  if (target.source_project_ids) throw new HttpError(400, `${target.name} is an aggregated board; move issues to one of its projects`);
+  type Move = { id: string; from?: IssueRow; oldKey?: string };
+  const moves = tx(() =>
+    issues.map((i): Move => {
+      // Re-read: an earlier move in this batch may have re-pointed this issue's parent.
+      const cur = requireIssue(i.id);
+      if (cur.project_id === target.id) return { id: cur.id };
+      const { created, oldKey } = moveOne(actor, cur, target);
+      return { id: created.id, from: cur, oldKey };
+    }),
+  );
+  const ids = moves.map((m) => m.id);
+  for (const m of moves) {
+    if (!m.from) continue;
+    addComment(actor, get<IssueRow>('SELECT * FROM issues WHERE id = ?', [m.id])!, `Moved from ${m.oldKey}`, 'system');
+    bus.publish({ type: 'issue.deleted', projectId: m.from.project_id, issueId: m.from.id, actorId: actor.id });
+    bus.publish({ type: 'issue.created', projectId: target.id, issueId: m.id, actorId: actor.id });
+  }
+  return ids.map((x) => get<IssueRow>('SELECT * FROM issues WHERE id = ?', [x])!);
 }
 
 export function addComment(actor: User | null, issue: IssueRow, body: string, source = 'web') {
@@ -634,12 +847,21 @@ export function addComment(actor: User | null, issue: IssueRow, body: string, so
   run('UPDATE issues SET updated_at = ? WHERE id = ?', [now(), issue.id]);
   if (actor && !actor.is_bot) watch(issue.id, actor.id);
   const key = issueKey(issue);
-  const mentioned = mentionedUserIds(body).filter((u) => u !== actor?.id);
-  for (const u of mentioned) watch(issue.id, u);
-  notify(mentioned, issue.id, actor, 'mention', `${actor?.name ?? 'Someone'} mentioned you on ${key}`);
-  notifyWatchers(issue.id, actor, 'comment', `${actor?.name ?? 'Someone'} commented on ${key}: ${body.slice(0, 120)}`, mentioned);
+  // The email carries more of the comment than the one-line inbox entry does.
+  const quote = body.length > 600 ? `${body.slice(0, 600)}…` : body;
+  const mentioned = notifyMentions(actor, issue, body);
+  notifyWatchers(issue.id, actor, 'comment', `${actor?.name ?? 'Someone'} commented on ${key}: ${body.slice(0, 120)}`, mentioned, { action: `${actor?.name ?? 'Someone'} commented`, quote });
   bus.publish({ type: 'comment.created', projectId: issue.project_id, issueId: issue.id, commentId: c.id, actorId: actor?.id ?? null });
   return c;
+}
+
+/** Tell everyone @mentioned in `body` (except the author and anyone in `already`) and make them watchers. */
+export function notifyMentions(actor: User | null, issue: IssueRow, body: string, already: string[] = []): string[] {
+  const mentioned = mentionedUserIds(body).filter((u) => u !== actor?.id && !already.includes(u));
+  for (const u of mentioned) watch(issue.id, u);
+  const who = actor?.name ?? 'Someone';
+  notify(mentioned, issue.id, actor, 'mention', `${who} mentioned you on ${issueKey(issue)}`, { action: `${who} mentioned you in a comment`, quote: body.length > 600 ? `${body.slice(0, 600)}…` : body });
+  return mentioned;
 }
 
 /** `@handle` where handle is the email local part, e.g. `@jane.doe`. */
@@ -651,17 +873,17 @@ export function mentionedUserIds(body: string): string[] {
     .map((u) => u.id);
 }
 
-export function notify(userIds: string[], issueId: string | null, actor: User | null, kind: string, message: string) {
+export function notify(userIds: string[], issueId: string | null, actor: User | null, kind: string, message: string, email?: EmailDetail) {
   for (const u of new Set(userIds)) {
     insert('notifications', { id: id(), user_id: u, issue_id: issueId, actor_id: actor?.id ?? null, kind, message, created_at: now() });
     bus.publish({ type: 'notification', userId: u });
-    emailNotification(u, issueId, kind, message);
+    emailNotification(u, issueId, kind, message, email);
   }
 }
 
-function notifyWatchers(issueId: string, actor: User | null, kind: string, message: string, exclude: string[] = []) {
+function notifyWatchers(issueId: string, actor: User | null, kind: string, message: string, exclude: string[] = [], email?: EmailDetail) {
   const watchers = all<{ user_id: string }>('SELECT user_id FROM issue_watchers WHERE issue_id = ?', [issueId])
     .map((w) => w.user_id)
     .filter((u) => u !== actor?.id && !exclude.includes(u));
-  notify(watchers, issueId, actor, kind, message);
+  notify(watchers, issueId, actor, kind, message, email);
 }

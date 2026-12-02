@@ -23,7 +23,7 @@ export interface State { id: string; project_id: string; name: string; color: st
 export interface IssueType { id: string; project_id: string; name: string; icon: string; color: string; is_epic: number; is_subtask: number; position: number }
 export interface Label { id: string; project_id: string; name: string; color: string }
 export interface Cycle { id: string; project_id: string; name: string; goal: string; status: 'planned' | 'active' | 'completed'; start_date: string | null; end_date: string | null; completed_at: string | null; created_at: string }
-export interface Module { id: string; project_id: string; name: string; description: string; status: 'backlog' | 'planned' | 'in_progress' | 'paused' | 'completed' | 'cancelled'; lead_id: string | null; start_date: string | null; target_date: string | null; total: number; done: number; created_at: string }
+export interface Epic { id: string; project_id: string; number: number; key: string; title: string; color: string | null; start_date: string | null; due_date: string | null; updated_at: string; state_name: string; state_color: string; state_category: StateCategory; lead_id: string | null; total: number; done: number }
 export interface ProjectMember { id: string; name: string; email: string; color: string; avatar_url?: string | null; org_role: OrgRole; role: ProjectRole }
 
 export interface Project {
@@ -56,6 +56,14 @@ export interface Project {
   icon: string | null;
   /** 'preset:name' | 'color:#hex' | 'image:<asset id>' | null (plain board). */
   background: string | null;
+  /** Forgejo: repository "Create branch" suggests (owner/name), and the state issues move to when their PR opens/merges/closes. */
+  dev_repo: string | null;
+  dev_sync_states: number;
+  /** Review newly opened pull requests with Claude, on the PR author's seat. */
+  dev_claude_review: number;
+  dev_state_pr_opened_id: string | null;
+  dev_state_pr_merged_id: string | null;
+  dev_state_pr_closed_id: string | null;
   my_role: ProjectRole | null;
   open_count?: number;
 }
@@ -96,8 +104,13 @@ export interface Issue {
   assignee_ids: string[];
   label_ids: string[];
   module_ids: string[];
-  parent: { id: string; key: string; title: string } | null;
+  /** The parent issue; shown as the issue's epic when `is_epic` is set, in the epic's `color` (see epicColor). */
+  parent: { id: string; key: string; title: string; is_epic: number; color: string | null } | null;
+  /** Parent is not an epic: the nearest epic up the parent chain (shown dimmed, "via" the parent), else null. */
+  inherited_epic?: { id: string; key: string; title: string; color: string | null } | null;
   sub_issues: { total: number; done: number };
+  /** Epics only: their own colour; null = derived from the id (see epicColor). */
+  color: string | null;
 }
 export interface IssueDetail extends Issue {
   children: Issue[];
@@ -125,14 +138,13 @@ export interface IssueFilters {
   type?: string[];
   priority?: string[];
   cycle?: string;
-  module?: string;
   /** Project keys (cross-project screens only). */
   project?: string[];
   /** State names; works across projects (single-project screens use `state` ids). */
   status?: string[];
   /** Label names; works across projects (single-project screens use `label` ids). */
   labelName?: string[];
-  /** Epic (module) ids; 'none' = no epic. */
+  /** Epic issue ids (matches their direct children); 'none' = parent is not an epic. */
   epic?: string[];
   /** Story-point values; 'none' = not estimated. */
   points?: string[];
@@ -144,6 +156,8 @@ export interface IssueFilters {
   groupBy?: 'state' | 'priority' | 'assignee' | 'type' | 'cycle' | 'label' | 'none';
   orderBy?: 'position' | 'updated' | 'created' | 'priority';
   showSubIssues?: boolean;
+  /** The epic strip above the issues; while it is on, the epics themselves are not listed as issues. Default on. */
+  showEpics?: boolean;
 }
 
 // ---------- Fetch ----------
@@ -201,7 +215,6 @@ export function issuesQueryString(projectKey: string | undefined, f: IssueFilter
   else if (f.project?.length) p.set('project', f.project.join(','));
   for (const k of ['state', 'category', 'assignee', 'label', 'type', 'priority', 'status', 'labelName', 'epic', 'points'] as const) if (f[k]?.length) p.set(k, f[k]!.join(','));
   if (f.cycle) p.set('cycle', f.cycle);
-  if (f.module) p.set('module', f.module);
   if (f.closed === 'none') p.set('closed', 'none');
   const closed = resolveDateFilter(f.closed);
   if (closed?.from) p.set('closedFrom', closed.from);
@@ -234,10 +247,10 @@ export function useProjectDetails(keys: string[]) {
   // eslint-disable-next-line react-hooks/exhaustive-deps
   return useMemo(() => new Map(results.flatMap((r) => (r.data ? [[r.data.key, r.data] as const] : []))), [stamp]);
 }
-export const useModules = (key?: string) => useQuery({ queryKey: ['modules', key], queryFn: () => api<Module[]>(`/api/projects/${key}/modules`), enabled: !!key });
-/** Epics (modules) of several projects at once, flattened. */
-export function useModulesOf(keys: string[]) {
-  const results = useQueries({ queries: keys.map((k) => ({ queryKey: ['modules', k], queryFn: () => api<Module[]>(`/api/projects/${k}/modules`) })) });
+export const useEpics = (key?: string) => useQuery({ queryKey: ['epics', key], queryFn: () => api<Epic[]>(`/api/projects/${key}/epics`), enabled: !!key });
+/** Epics of several projects at once, flattened. */
+export function useEpicsOf(keys: string[]) {
+  const results = useQueries({ queries: keys.map((k) => ({ queryKey: ['epics', k], queryFn: () => api<Epic[]>(`/api/projects/${k}/epics`) })) });
   const stamp = results.map((r) => r.dataUpdatedAt).join();
   // eslint-disable-next-line react-hooks/exhaustive-deps
   return useMemo(() => results.flatMap((r) => r.data ?? []), [stamp]);
@@ -248,6 +261,42 @@ export const useIssues = (projectKey: string | undefined, f: IssueFilters, extra
 };
 export const useIssue = (key?: string) => useQuery({ queryKey: ['issue', key], queryFn: () => api<IssueDetail>(`/api/issues/${key}`), enabled: !!key });
 export const useTimeline = (key?: string) => useQuery({ queryKey: ['timeline', key], queryFn: () => api<TimelineItem[]>(`/api/issues/${key}/timeline`), enabled: !!key });
+/** A Forgejo branch, commit or pull request linked to an issue (server: services/forgejo.ts). */
+export interface DevLink {
+  id: string;
+  kind: 'branch' | 'commit' | 'pr';
+  repo: string;
+  /** Branch name, commit sha or PR number. */
+  ref: string;
+  title: string;
+  url: string | null;
+  author_name: string | null;
+  author_email: string | null;
+  state: 'open' | 'merged' | 'closed' | null;
+  head: string | null;
+  base: string | null;
+  sha: string | null;
+  occurred_at: string | null;
+  source: 'auto' | 'manual';
+  created_at: string;
+  updated_at: string;
+}
+export interface Development {
+  configured: boolean;
+  default_repo: string | null;
+  suggested_branch: string;
+  /** The project reviews new pull requests with Claude. */
+  review_enabled: boolean;
+  /** Whether the viewer has linked their own Claude seat. */
+  my_seat: { enabled: boolean; linked: boolean };
+  pull_requests: DevLink[];
+  branches: DevLink[];
+  commits: DevLink[];
+}
+export interface ForgejoRepo { full_name: string; html_url: string; default_branch: string | null; archived: number }
+export interface ForgejoBranch { name: string; sha: string | null; updated_at: string | null; message: string }
+export const useDevelopment = (key?: string) => useQuery({ queryKey: ['dev', key], queryFn: () => api<Development>(`/api/issues/${key}/development`), enabled: !!key });
+export const useForgejoRepos = (enabled = true) => useQuery({ queryKey: ['forgejo-repos'], queryFn: () => api<ForgejoRepo[]>('/api/forgejo/repos'), enabled, staleTime: 5 * 60_000 });
 export const useWorkspace = () => useQuery({ queryKey: ['workspace'], queryFn: () => api<any>('/api/workspace') });
 export const useNotificationCount = () => useQuery({ queryKey: ['notifications', 'count'], queryFn: () => api<{ unread: number }>('/api/notifications/count') });
 
@@ -304,13 +353,15 @@ export function useLiveUpdates(enabled: boolean) {
           return touch(['notifications']);
         case 'claude.event':
           return touch(['run', e.runId]);
+        case 'dev.updated':
+          return touch(['dev']);
         case 'claude.run':
           return touch(['run', e.runId], ['runs', e.issueId], ['timeline'], ['issue'], ['claude-runs']);
         case 'project.updated':
         case 'cycle.updated':
-          return touch(['project'], ['projects'], ['modules'], ['issues']);
+          return touch(['project'], ['projects'], ['epics'], ['issues']);
         default:
-          return touch(['issues'], ['issue'], ['timeline'], ['home'], ['projects']);
+          return touch(['issues'], ['issue'], ['timeline'], ['home'], ['projects'], ['epics']);
       }
     };
     return () => {

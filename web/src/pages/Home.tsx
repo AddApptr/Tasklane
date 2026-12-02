@@ -93,12 +93,12 @@ export function HomePage() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-12 shrink-0 items-center border-b border-zinc-200 px-4 dark:border-zinc-800">
+      <div className="flex h-14 shrink-0 items-center border-b border-zinc-200 px-4 dark:border-zinc-800">
         <span className="font-medium">Home</span>
         <span className="ml-2 text-sm text-zinc-500">{data?.workspaceName}</span>
       </div>
       <div className="flex-1 overflow-auto">
-        <div className="w-full max-w-[1600px] space-y-6 px-6 py-6 lg:px-8">
+        <div className="w-full space-y-6 px-6 py-6 lg:px-8">
           <div>
             <h1 className="text-2xl font-semibold">
               {greeting()}, {firstName}
@@ -130,7 +130,7 @@ export function HomePage() {
                 <Stat label="Active sprints" value={data.activeCycles.length} />
               </div>
 
-              <div className="grid gap-6 lg:grid-cols-[1.4fr_1fr]">
+              <div className="grid gap-6 lg:grid-cols-2">
                 <div className="space-y-6">
                   <Card title="Assigned to me" icon={<CheckCircle2 className="size-4 text-zinc-400" />} action={<Link to="/my-issues" className="text-xs text-brand-600">View all</Link>}>
                     {data.assigned.length ? (

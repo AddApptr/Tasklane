@@ -51,7 +51,7 @@ export function InboxPage() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-3 border-b border-zinc-200 px-4 dark:border-zinc-800">
+      <div className="flex h-14 shrink-0 items-center gap-3 border-b border-zinc-200 px-4 dark:border-zinc-800">
         <span className="font-medium">Inbox</span>
         <div className="flex rounded-md bg-zinc-100 p-0.5 text-xs dark:bg-zinc-800">
           {(['all', 'unread'] as const).map((t) => (
@@ -65,7 +65,7 @@ export function InboxPage() {
         </Button>
       </div>
       <div className="flex-1 overflow-auto">
-        <div className="w-full max-w-5xl px-6 py-4 lg:px-8">
+        <div className="w-full px-6 py-4 lg:px-8">
           {isLoading ? (
             <div className="flex justify-center py-12">
               <Spinner />

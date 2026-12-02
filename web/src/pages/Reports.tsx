@@ -144,7 +144,7 @@ export function ReportsPage() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800">
+      <div className="flex h-14 shrink-0 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800">
         <ClipboardCheck className="size-4 text-zinc-500" />
         <span className="font-medium">Reports</span>
         <span className="text-sm text-zinc-500">Completed work</span>
@@ -203,7 +203,7 @@ export function ReportsPage() {
             Pick another {period} or project.
           </Empty>
         ) : (
-          <div className="w-full max-w-[1600px] space-y-6 px-6 py-6 lg:px-8">
+          <div className="w-full space-y-6 px-6 py-6 lg:px-8">
             <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
               <Tile label="Story points achieved" value={fmtPts(pts(issues))} sub={unestimated ? `${unestimated} done without points` : 'all done issues estimated'} />
               <Tile label="Issues done" value={done.length} sub={cancelled ? `+ ${cancelled} cancelled` : undefined} />

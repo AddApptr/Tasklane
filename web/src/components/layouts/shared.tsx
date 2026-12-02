@@ -12,13 +12,15 @@ export interface DisplayProps {
   priority: boolean;
   assignee: boolean;
   labels: boolean;
+  /** The epic an issue belongs to (list rows). */
+  epic: boolean;
   estimate: boolean;
   due: boolean;
   cycle: boolean;
   subIssues: boolean;
 }
-export const DEFAULT_DISPLAY: DisplayProps = { key: true, type: true, priority: true, assignee: true, labels: true, estimate: true, due: true, cycle: false, subIssues: true };
-export const DISPLAY_LABELS: Record<keyof DisplayProps, string> = { key: 'ID', type: 'Type', priority: 'Priority', assignee: 'Assignee', labels: 'Labels', estimate: 'Estimate', due: 'Due date', cycle: 'Sprint', subIssues: 'Sub-issues' };
+export const DEFAULT_DISPLAY: DisplayProps = { key: true, type: true, priority: true, assignee: true, labels: true, epic: true, estimate: true, due: true, cycle: false, subIssues: true };
+export const DISPLAY_LABELS: Record<keyof DisplayProps, string> = { key: 'ID', type: 'Type', priority: 'Priority', assignee: 'Assignee', labels: 'Labels', epic: 'Epic', estimate: 'Story points', due: 'Due date', cycle: 'Sprint', subIssues: 'Sub-issues' };
 
 export type GroupBy = NonNullable<IssueFilters['groupBy']>;
 
@@ -34,6 +36,8 @@ export interface LayoutProps {
   users: User[];
   /** Aggregated board: details of the source projects, keyed by project key. */
   sources?: Map<string, ProjectDetail>;
+  /** The screen's storage key; layouts use it to remember per-screen UI state such as folded list groups. */
+  storageKey?: string;
 }
 
 export interface Group {
@@ -122,11 +126,12 @@ export function groupIssues(issues: Issue[], groupBy: GroupBy, project: ProjectD
     default: {
       if (!project && sources?.size) {
         // Aggregated board: one column per state name; dropping maps to the same-named state in the issue's project.
+        // The first source project that defines a name fixes its column position, so the board keeps that project's
+        // workflow order; taking the lowest position across projects could put e.g. PENDING before IN REVIEW.
         const cols = new Map<string, { name: string; color: string; category: string; rank: number }>();
         const add = (s: { name: string; color: string; category: string }, position: number) => {
-          const rank = CATEGORY_ORDER.indexOf(s.category) * 1000 + position;
-          const cur = cols.get(s.name);
-          if (!cur || rank < cur.rank) cols.set(s.name, { name: s.name, color: s.color, category: s.category, rank });
+          if (cols.has(s.name)) return;
+          cols.set(s.name, { name: s.name, color: s.color, category: s.category, rank: CATEGORY_ORDER.indexOf(s.category) * 1000 + position });
         };
         for (const p of sources.values()) p.states.forEach((s) => add(s, s.position));
         issues.forEach((i) => cols.has(i.state.name) || add(i.state, 999));
@@ -157,7 +162,7 @@ export function groupIssues(issues: Issue[], groupBy: GroupBy, project: ProjectD
         return groups;
       }
       return [...project.states]
-        .sort((a, b) => a.position - b.position)
+        .sort((a, b) => CATEGORY_ORDER.indexOf(a.category) - CATEGORY_ORDER.indexOf(b.category) || a.position - b.position)
         .map((s) => ({ id: s.id, label: s.name, color: s.color, icon: <StateIcon category={s.category} color={s.color} />, issues: sort(issues.filter((i) => i.state_id === s.id)), patchFor: () => ({ state_id: s.id }), createValues: { state_id: s.id } }));
     }
   }

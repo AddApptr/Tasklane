@@ -4,23 +4,23 @@
 // These routes are self-contained under one prefix so a deployment can keep Tasklane on a private
 // network and publish only the connector through a reverse proxy. Such a proxy needs to forward ONLY:
 //   /tasklane/mcp                                           MCP JSON-RPC (Bearer, oauth tokens only)
-//   /tasklane/mcp/*                                         register, authorize, google/callback, authorize/approve, token
+//   /tasklane/mcp/*                                         register, authorize, token
 //   /.well-known/oauth-protected-resource/tasklane/mcp      RFC 9728 metadata
 //   /.well-known/oauth-authorization-server/tasklane/mcp    RFC 8414 metadata
 // Keep that list (also in docs/claude-code.md) in sync with the routes below.
 //
-// Flow: claude.ai registers itself (DCR) → /authorize → Google sign-in (company domain, existing active
-// Tasklane user) → consent page → one-shot code → /token (PKCE S256) → 1h access token + 30d rotating
+// Flow: claude.ai registers itself (DCR) → /authorize → consent page in the Tasklane UI (TASKLANE_BASE_URL, the
+// user's normal Tasklane session; /api/mcp/authorize/*) → one-shot code → /token (PKCE S256) → 1h access token + 30d rotating
 // refresh token, stored hashed in api_tokens (kind 'oauth'). Tools then call Tasklane's own REST API
 // in-process with that token, so all the usual permission checks apply.
 import crypto from 'node:crypto';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
+import { SUPPORTED_PROTOCOL_VERSIONS } from '@modelcontextprotocol/sdk/types.js';
 import { get, getSetting, id, insert, now, run, setSetting } from '../db.ts';
-import { randomToken, sha256 } from '../auth.ts';
+import { HttpError, randomToken, requireUser, sha256 } from '../auth.ts';
 import { config } from '../config.ts';
-import { google } from './google.ts';
 import { parseApiResponse, registerTasklaneTools, type ApiFn } from '../../mcp/tools.ts';
 
 export const MCP_PATH = '/tasklane/mcp';
@@ -33,7 +33,6 @@ export const MCP_PATH = '/tasklane/mcp';
 export const REMOTE_EXCLUDED_TOOLS = ['run_claude'];
 /** Registered clients that never completed a sign-in are deleted after this long. */
 const UNUSED_CLIENT_TTL_MS = 86400_000;
-const BIND_COOKIE = 'tl_mcp_auth';
 const REQUEST_TTL_S = 600;
 const CODE_TTL_MS = 60_000;
 const ACCESS_TTL_MS = 60 * 60_000;
@@ -229,7 +228,9 @@ export default async function mcpRoutes(app: FastifyInstance) {
     });
   });
 
-  // --- authorize: validate, then send the browser to Google ---
+  // --- authorize: validate, then send the browser to the consent page in the Tasklane UI ---
+  // The original params travel as a signed, short-lived blob; the UI (private host, normal
+  // Tasklane session) shows who is connecting and posts the decision to /api/mcp/authorize/approve.
   app.get<{ Querystring: Record<string, string> }>(`${MCP_PATH}/authorize`, async (req, reply) => {
     const q = req.query;
     const client = clientById(q.client_id);
@@ -244,10 +245,7 @@ export default async function mcpRoutes(app: FastifyInstance) {
     };
     if (q.response_type !== 'code') return back('unsupported_response_type');
     if (!q.code_challenge || (q.code_challenge_method ?? 'S256') !== 'S256') return back('invalid_request');
-    if (!google.enabled()) return page(reply, 503, 'Unavailable', '<h1>Google sign-in is not configured</h1><p>Ask a Tasklane admin.</p>');
 
-    const bind = randomToken(16);
-    const nonce = randomToken(16);
     const params: AuthParams = {
       client_id: client.id,
       redirect_uri: q.redirect_uri,
@@ -256,88 +254,47 @@ export default async function mcpRoutes(app: FastifyInstance) {
       scope: q.scope || 'mcp',
       resource: q.resource || resourceUrl(req),
     };
-    reply.setCookie(BIND_COOKIE, bind, { path: MCP_PATH, httpOnly: true, sameSite: 'lax', secure: req.protocol === 'https', maxAge: REQUEST_TTL_S });
-    const domains = google.allowedDomains();
-    const g = new URLSearchParams({
-      client_id: google.clientId(),
-      redirect_uri: `${origin(req)}${MCP_PATH}/google/callback`,
-      response_type: 'code',
-      scope: 'openid email',
-      state: sign({ params, bind, nonce }, REQUEST_TTL_S),
-      nonce,
-      prompt: 'select_account',
-      ...(domains.length === 1 ? { hd: domains[0] } : {}),
-    });
-    return reply.redirect(`https://accounts.google.com/o/oauth2/v2/auth?${g}`);
+    const ui = new URL('/connect/mcp', config.baseUrl);
+    ui.searchParams.set('req', sign({ params }, REQUEST_TTL_S));
+    return reply.redirect(ui.toString());
   });
 
-  // --- Google callback: identify the user, show the consent page ---
-  app.get<{ Querystring: { code?: string; state?: string; error?: string } }>(`${MCP_PATH}/google/callback`, async (req, reply) => {
-    const fail = (msg: string) => page(reply, 400, 'Sign-in failed', `<h1>Sign-in failed</h1><p>${esc(msg)}</p>`);
-    const st = verify<{ params: AuthParams; bind: string; nonce: string }>(req.query.state);
-    if (!st || st.bind !== req.cookies[BIND_COOKIE]) return fail('This sign-in request expired or was started in another browser. Start again from Claude.');
-    if (req.query.error || !req.query.code) return fail(req.query.error === 'access_denied' ? 'Sign-in was cancelled.' : `Google error: ${req.query.error ?? 'no code'}`);
+  // --- consent UI API (served on the main Tasklane host under /api, never through a connector-only public proxy) ---
+  // Session cookie only: an API or connector token must not be able to approve a new connection.
+  const consentUser = (req: FastifyRequest) => {
+    if (req.headers.authorization) throw new HttpError(401, 'Sign in to Tasklane in the browser');
+    const user = requireUser(req);
+    if (user.is_bot) throw new HttpError(403, 'Bot users cannot connect clients');
+    return user;
+  };
+  const authRequest = (blob: unknown) => {
+    const r = verify<{ params: AuthParams }>(blob);
+    const client = r && clientById(r.params.client_id);
+    if (!r || !client) throw new HttpError(400, 'This connection request expired. Start again from Claude.');
+    return { params: r.params, client };
+  };
 
-    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        code: req.query.code,
-        client_id: google.clientId(),
-        client_secret: google.clientSecret(),
-        redirect_uri: `${origin(req)}${MCP_PATH}/google/callback`,
-        grant_type: 'authorization_code',
-      }),
-    });
-    const tokens = (await tokenRes.json()) as { id_token?: string; error_description?: string };
-    if (!tokenRes.ok || !tokens.id_token) return fail(`Google sign-in failed: ${tokens.error_description ?? tokenRes.status}`);
-    // ID token received directly from Google's token endpoint over TLS (OIDC Core §3.1.3.7): validate claims.
-    const c = JSON.parse(Buffer.from(tokens.id_token.split('.')[1], 'base64url').toString('utf8'));
-    if (!['https://accounts.google.com', 'accounts.google.com'].includes(c.iss) || c.aud !== google.clientId() || c.exp * 1000 < Date.now() || c.nonce !== st.nonce)
-      return fail('Invalid Google ID token.');
-    const email = String(c.email ?? '').toLowerCase();
-    const domains = google.allowedDomains();
-    if (!email || !c.email_verified) return fail('Your Google account has no verified email.');
-    if (domains.length && !(c.hd && domains.includes(String(c.hd).toLowerCase()) && domains.includes(email.split('@')[1])))
-      return fail(`Use your ${domains.join(' / ')} Google account.`);
-
-    // Only existing, active, human Tasklane users. New accounts are created by signing in to Tasklane itself.
-    const user = get<{ id: string; name: string }>('SELECT id, name FROM users WHERE lower(email) = ? AND active = 1 AND is_bot = 0', [email]);
-    if (!user) return fail(`${email} has no active Tasklane account. Sign in to Tasklane itself once, then try again.`);
-
-    const client = clientById(st.params.client_id);
-    if (!client) return fail('Unknown client.');
-    const ticket = sign({ params: st.params, bind: st.bind, user_id: user.id }, REQUEST_TTL_S);
-    return page(
-      reply,
-      200,
-      'Connect to Tasklane',
-      `<h1>Connect ${esc(client.name)} to Tasklane?</h1>
-<p>Signed in as <b>${esc(user.name)}</b> (${esc(email)}).</p>
-<p><b>${esc(client.name)}</b> will be able to see and change the projects and issues you can access, acting as you.</p>
-<p>Disconnect it any time under Tasklane → Profile → API tokens.</p>
-<form method="post" action="${MCP_PATH}/authorize/approve"><input type="hidden" name="ticket" value="${esc(ticket)}">
-<div class="row"><button name="decision" value="deny">Cancel</button><button class="primary" name="decision" value="allow">Allow</button></div></form>`,
-    );
+  app.post(`/api/mcp/authorize/inspect`, async (req) => {
+    const user = consentUser(req);
+    const { params, client } = authRequest(((req.body ?? {}) as Record<string, unknown>).req);
+    return { client_name: client.name, redirect_host: new URL(params.redirect_uri).host, scope: params.scope, user: { name: user.name, email: user.email } };
   });
 
-  // --- consent decision ---
-  app.post(`${MCP_PATH}/authorize/approve`, async (req, reply) => {
-    const body = (req.body ?? {}) as Record<string, string>;
-    const t = verify<{ params: AuthParams; bind: string; user_id: string }>(body.ticket);
-    if (!t || t.bind !== req.cookies[BIND_COOKIE]) return page(reply, 400, 'Expired', '<h1>This request expired</h1><p>Start again from Claude.</p>');
-    reply.clearCookie(BIND_COOKIE, { path: MCP_PATH });
-    const u = new URL(t.params.redirect_uri);
-    if (t.params.state) u.searchParams.set('state', t.params.state);
+  app.post(`/api/mcp/authorize/approve`, async (req) => {
+    const user = consentUser(req);
+    const body = (req.body ?? {}) as Record<string, unknown>;
+    const { params } = authRequest(body.req);
+    const u = new URL(params.redirect_uri);
+    if (params.state) u.searchParams.set('state', params.state);
     if (body.decision !== 'allow') {
       u.searchParams.set('error', 'access_denied');
-      return reply.redirect(u.toString(), 303);
+      return { redirect_url: u.toString() };
     }
     const code = randomToken(32);
-    codes.set(code, { ...t.params, user_id: t.user_id, expires: Date.now() + CODE_TTL_MS });
     for (const [k, v] of codes) if (v.expires < Date.now()) codes.delete(k);
+    codes.set(code, { ...params, user_id: user.id, expires: Date.now() + CODE_TTL_MS });
     u.searchParams.set('code', code);
-    return reply.redirect(u.toString(), 303);
+    return { redirect_url: u.toString() };
   });
 
   // --- token endpoint ---
@@ -401,6 +358,18 @@ export default async function mcpRoutes(app: FastifyInstance) {
           .send({ error: 'invalid_token' });
       }
       if (req.method !== 'POST') return reply.code(405).header('allow', 'POST').send({ error: 'Method not allowed (stateless server)' });
+
+      // Newer clients probe with their own latest spec version first and fall back to `initialize` on
+      // this 400. That is ordinary negotiation, so answer it here: the SDK transport would send the
+      // same response but also raise it through onerror, which Sentry records as an error every time.
+      const version = req.headers['mcp-protocol-version'];
+      if (typeof version === 'string' && !SUPPORTED_PROTOCOL_VERSIONS.includes(version)) {
+        return reply.code(400).send({
+          jsonrpc: '2.0',
+          error: { code: -32000, message: `Bad Request: Unsupported protocol version: ${version} (supported versions: ${SUPPORTED_PROTOCOL_VERSIONS.join(', ')})` },
+          id: null,
+        });
+      }
 
       const api: ApiFn = async (method, path, body) => {
         const res = await app.inject({

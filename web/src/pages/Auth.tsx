@@ -2,23 +2,14 @@ import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Navigate, useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { api, queryClient, useMe, type AuthConfig } from '../api';
-import { Button, Field, Input, Spinner, toastError } from '../ui';
-
-function Logo() {
-  return (
-    <svg viewBox="0 0 32 32" className="size-10" aria-hidden>
-      <rect width="32" height="32" rx="8" fill="#4f46e5" />
-      <path d="M8 11h16M8 16h11M8 21h7" stroke="white" strokeWidth="3" strokeLinecap="round" />
-    </svg>
-  );
-}
+import { Button, Field, Input, LogoMark, Spinner, toastError } from '../ui';
 
 function AuthCard({ title, subtitle, children }: { title: string; subtitle?: ReactNode; children: ReactNode }) {
   return (
     <div className="flex min-h-full items-center justify-center bg-zinc-50 p-4 dark:bg-zinc-950">
       <div className="w-full max-w-sm">
         <div className="mb-6 flex flex-col items-center gap-3 text-center">
-          <Logo />
+          <LogoMark className="size-10" />
           <div>
             <h1 className="text-xl font-semibold">{title}</h1>
             {subtitle && <p className="mt-1 text-sm text-zinc-500">{subtitle}</p>}
@@ -235,6 +226,65 @@ export function InvitePage() {
           {busy && <Spinner className="size-3" />} {isReset ? 'Save and sign in' : 'Accept invite'}
         </Button>
       </form>
+      )}
+    </AuthCard>
+  );
+}
+
+/**
+ * OAuth consent for the remote MCP connector (claude.ai etc.). The public /tasklane/mcp/authorize
+ * redirects here with a signed request; approving returns the browser to the client with a code.
+ */
+export function McpConnectPage() {
+  const [params] = useSearchParams();
+  const req = params.get('req') ?? '';
+  const { data: me, isLoading: meLoading } = useMe();
+  const [busy, setBusy] = useState<'allow' | 'deny' | null>(null);
+  const info = useQuery({
+    queryKey: ['mcp-connect', req],
+    queryFn: () => api<{ client_name: string; redirect_host: string; user: { name: string; email: string } }>('/api/mcp/authorize/inspect', { body: { req } }),
+    enabled: !!me?.user && !!req,
+    retry: false,
+  });
+  if (meLoading) return null;
+  if (!me?.user) return <Navigate to={`/login?next=${encodeURIComponent(location.pathname + location.search)}`} replace />;
+
+  const decide = async (decision: 'allow' | 'deny') => {
+    setBusy(decision);
+    try {
+      const r = await api<{ redirect_url: string }>('/api/mcp/authorize/approve', { body: { req, decision } });
+      window.location.assign(r.redirect_url);
+    } catch (err) {
+      toastError(err);
+      setBusy(null);
+    }
+  };
+
+  const failed = !req || info.isError;
+  return (
+    <AuthCard title={info.data ? `Connect ${info.data.client_name}?` : 'Connect to Tasklane'}>
+      {failed ? (
+        <p className="text-sm text-zinc-600 dark:text-zinc-400">{(info.error as Error | null)?.message ?? 'This connection request is invalid.'} Start again from Claude.</p>
+      ) : !info.data ? (
+        <div className="flex justify-center py-4"><Spinner /></div>
+      ) : (
+        <div className="space-y-3 text-sm text-zinc-600 dark:text-zinc-400">
+          <p>
+            Signed in as <b className="text-zinc-900 dark:text-zinc-100">{info.data.user.name}</b> ({info.data.user.email}).
+          </p>
+          <p>
+            <b className="text-zinc-900 dark:text-zinc-100">{info.data.client_name}</b> ({info.data.redirect_host}) will be able to see and change the projects and issues you can access, acting as you.
+          </p>
+          <p>Disconnect it any time under Profile → API tokens.</p>
+          <div className="flex gap-2 pt-2">
+            <Button className="flex-1" disabled={!!busy} onClick={() => decide('deny')}>
+              {busy === 'deny' && <Spinner className="size-3" />} Cancel
+            </Button>
+            <Button variant="primary" className="flex-1" disabled={!!busy} onClick={() => decide('allow')}>
+              {busy === 'allow' && <Spinner className="size-3" />} Allow
+            </Button>
+          </div>
+        </div>
       )}
     </AuthCard>
   );

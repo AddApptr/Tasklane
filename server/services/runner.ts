@@ -8,8 +8,9 @@ import { claudeBotUser, HttpError, type User } from '../auth.ts';
 import { addComment, getProject, issueKey, updateIssue, type IssueRow, type ProjectRow } from './issues.ts';
 import { anthropicApiKey, claudeModel } from './ai.ts';
 import { authedUrl, git, openPullRequest, redact } from './git.ts';
+import { executeReview } from './review.ts';
 
-export type RunMode = 'implement' | 'plan';
+export type RunMode = 'implement' | 'plan' | 'review';
 
 const controllers = new Map<string, AbortController>();
 /** Swappable for tests, which exercise the git pipeline with a scripted agent. */
@@ -17,9 +18,14 @@ let queryImpl: typeof query = query;
 export function setQueryImplForTests(q: typeof query) {
   queryImpl = q;
 }
+export const getQueryImpl = () => queryImpl;
 /** Development only: let runs use the local Claude Code login instead of an API key. */
 const devUseClaudeLogin = process.env.TASKLANE_DEV_USE_CLAUDE_LOGIN === '1';
 let active = 0;
+
+export const logRun = (runId: string, kind: string, text: string) => log(runId, kind, text);
+export const setRunStatus = (runId: string, status: string, patch: Record<string, any> = {}) => setStatus(runId, status, patch);
+export const pumpRuns = () => pump();
 
 function log(runId: string, kind: string, text: string) {
   const r = get<{ issue_id: string }>('SELECT issue_id FROM claude_runs WHERE id = ?', [runId]);
@@ -156,6 +162,11 @@ function describe(msg: SDKMessage): { kind: string; text: string }[] {
 
 async function execute(runId: string) {
   const r = get<{ issue_id: string; mode: RunMode; extra_instructions: string; triggered_by: string | null }>('SELECT * FROM claude_runs WHERE id = ?', [runId])!;
+  if (r.mode === 'review') {
+    const ctl = new AbortController();
+    controllers.set(runId, ctl);
+    return executeReview(runId, ctl);
+  }
   const issue = get<IssueRow>('SELECT * FROM issues WHERE id = ?', [r.issue_id])!;
   const project = getProject(issue.project_id)!;
   const key = issueKey(issue);
@@ -270,6 +281,9 @@ async function execute(runId: string) {
 
 /** Runs that were in flight when the server stopped cannot be resumed. */
 export function startRunner() {
+  // A review interrupted by a restart just starts over; its progress card on the PR is still waiting for it.
+  run(`UPDATE claude_runs SET status = 'queued', started_at = NULL WHERE status = 'running' AND mode = 'review'`);
+  setImmediate(pump);
   for (const r of all<{ id: string }>(`SELECT id FROM claude_runs WHERE status = 'running'`)) {
     update('claude_runs', r.id, { status: 'failed', error: 'Server restarted during the run', finished_at: now() });
   }

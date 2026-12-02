@@ -1,4 +1,5 @@
-// Usage: node server/cli/import-jira.ts --site acme --email you@acme.com --token $JIRA_TOKEN --projects CORE,DSP [--skip-done]
+// Usage: node server/cli/import-jira.ts --site acme --email you@acme.com --token $JIRA_TOKEN --projects CORE,DSP [--skip-done] [--update]
+// --update also refreshes issues imported earlier that changed in Jira since (Jira wins unless edited in Tasklane later).
 import { parseArgs } from 'node:util';
 import { get, id, insert, now } from '../db.ts';
 import type { User } from '../auth.ts';
@@ -11,11 +12,12 @@ const { values } = parseArgs({
     token: { type: 'string', default: process.env.JIRA_API_TOKEN },
     projects: { type: 'string' },
     'skip-done': { type: 'boolean', default: false },
+    update: { type: 'boolean', default: false },
   },
 });
 
 if (!values.site || !values.email || !values.token || !values.projects) {
-  console.error('Usage: node server/cli/import-jira.ts --site <site> --email <email> --token <api token> --projects KEY1,KEY2 [--skip-done]');
+  console.error('Usage: node server/cli/import-jira.ts --site <site> --email <email> --token <api token> --projects KEY1,KEY2 [--skip-done] [--update]');
   process.exit(1);
 }
 
@@ -45,7 +47,7 @@ const timer = setInterval(() => {
   }
 }, 1000);
 
-await runJiraImport(jobId, { site, email: values.email, apiToken: values.token, projectKeys, includeDone: !values['skip-done'], createdBy: owner });
+await runJiraImport(jobId, { site, email: values.email, apiToken: values.token, projectKeys, includeDone: !values['skip-done'], updateExisting: values.update, createdBy: owner });
 clearInterval(timer);
 const job = get<{ status: string; log: string }>('SELECT status, log FROM import_jobs WHERE id = ?', [jobId])!;
 if (job.log.length > lastLogLen) console.log(job.log.slice(lastLogLen ? lastLogLen + 1 : 0));

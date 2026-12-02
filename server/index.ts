@@ -17,9 +17,14 @@ import slackRoutes from './routes/slack.ts';
 import importRoutes from './routes/import.ts';
 import googleRoutes from './routes/google.ts';
 import mcpRoutes from './routes/mcp.ts';
+import forgejoRoutes, { FORGEJO_PAGE_ROUTES } from './routes/forgejo.ts';
+import seatRoutes from './routes/seats.ts';
 import { startSlackNotifier } from './services/slack.ts';
 import { startRunner } from './services/runner.ts';
 import { startHousekeeping, startWebhooks } from './services/webhooks.ts';
+import { startWeeklySummary } from './services/weeklySummary.ts';
+import { forgejoPublicOrigin, startForgejoSync } from './services/forgejo.ts';
+import { endAllSeatSetups } from './services/seats.ts';
 
 export async function buildApp() {
   const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 5 * 1024 * 1024, trustProxy: true });
@@ -41,7 +46,10 @@ export async function buildApp() {
     try {
       host = new URL(origin).host;
     } catch {}
-    if (host !== req.headers.host) return reply.code(403).send({ error: 'Cross-origin request blocked' });
+    if (host === req.headers.host) return;
+    // Forgejo's pages may call their few routes (the session cookie is same-site, so it comes along).
+    if (FORGEJO_PAGE_ROUTES.includes(req.url.split('?')[0]) && origin === forgejoPublicOrigin()) return;
+    return reply.code(403).send({ error: 'Cross-origin request blocked' });
   });
 
   app.setErrorHandler((err: any, req, reply) => {
@@ -62,6 +70,8 @@ export async function buildApp() {
   await app.register(importRoutes);
   await app.register(googleRoutes);
   await app.register(mcpRoutes);
+  await app.register(forgejoRoutes);
+  await app.register(seatRoutes);
 
   // Serve the built SPA (npm run build → dist/web) with client-side routing fallback.
   const webDir = path.resolve('dist/web');
@@ -81,9 +91,14 @@ if (import.meta.main) {
   startSlackNotifier();
   startWebhooks();
   startHousekeeping();
+  startWeeklySummary();
   startRunner();
+  startForgejoSync();
   await app.listen({ port: config.port, host: config.host });
   for (const sig of ['SIGINT', 'SIGTERM'] as const) {
-    process.on(sig, () => app.close().then(() => process.exit(0)));
+    process.on(sig, () => {
+      endAllSeatSetups();
+      app.close().then(() => process.exit(0));
+    });
   }
 }

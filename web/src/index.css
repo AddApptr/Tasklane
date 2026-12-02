@@ -1,11 +1,17 @@
 @import "tailwindcss";
 
+/* Inter, self-hosted under its own family name, so the UI renders identical type on every machine
+   (no external request, no reliance on an installed Inter). */
+@font-face { font-family: "Inter Tasklane"; font-style: normal; font-weight: 100 900; font-display: swap; src: url("./assets/fonts/InterVariable.woff2") format("woff2"); }
+@font-face { font-family: "Inter Tasklane"; font-style: italic; font-weight: 100 900; font-display: swap; src: url("./assets/fonts/InterVariable-Italic.woff2") format("woff2"); }
+
 @custom-variant dark (&:where(.dark, .dark *));
 
 @theme {
-  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-sans: "Inter Tasklane", "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
   --color-brand-50: #eef2ff;
   --color-brand-100: #e0e7ff;
+  --color-brand-400: #818cf8;
   --color-brand-500: #6366f1;
   --color-brand-600: #4f46e5;
   --color-brand-700: #4338ca;
@@ -13,6 +19,23 @@
 
 html, body, #root { height: 100%; }
 body { @apply bg-white text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100; font-size: 14px; }
+
+/* Tailwind 4's preflight resets buttons to the default arrow cursor; anything clickable should show a pointer
+   (tabs, layout switchers, filter/display toggles, sidebar rows, …). Disabled controls keep their own cursor. */
+@layer base {
+  button:not(:disabled), [role="button"]:not([aria-disabled="true"]), summary { cursor: pointer; }
+}
+
+/* Native dropdowns: the browser draws its arrow flush against the right border. Draw our own chevron with some
+   room instead. Unlayered on purpose, so the right padding wins over px-* utilities on the element. */
+select:not([multiple]):not([size]) {
+  appearance: none;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2371717a' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 0.5rem center;
+  background-size: 0.875rem;
+  padding-right: 1.75rem;
+}
 
 /* Rendered markdown (descriptions, comments, pages) */
 .prose-tl { @apply text-[14px] leading-6 break-words; }
@@ -22,7 +45,8 @@ body { @apply bg-white text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc
 .prose-tl p { @apply my-2; }
 .prose-tl ul { @apply list-disc pl-6 my-2; }
 .prose-tl ol { @apply list-decimal pl-6 my-2; }
-.prose-tl li > input[type=checkbox] { @apply mr-1.5 align-middle; }
+/* Same box as the editor's checklist (see .tl-rich below): 15px, brand colour, nudged up 1px to sit level with the text. */
+.prose-tl li > input[type=checkbox] { @apply relative mr-1.5 align-middle; top: -1px; width: 15px; height: 15px; accent-color: var(--color-brand-600); }
 .prose-tl a { @apply text-brand-600 underline underline-offset-2 dark:text-brand-500; }
 .prose-tl code { @apply rounded bg-zinc-100 px-1 py-0.5 text-[12.5px] font-mono dark:bg-zinc-800; }
 .prose-tl pre { @apply my-2 overflow-x-auto rounded-md bg-zinc-100 p-3 text-[12.5px] dark:bg-zinc-900; }
@@ -31,7 +55,33 @@ body { @apply bg-white text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc
 .prose-tl table { @apply my-2 border-collapse text-sm; }
 .prose-tl th, .prose-tl td { @apply border border-zinc-200 px-2 py-1 dark:border-zinc-700; }
 .prose-tl img { @apply max-w-full rounded; }
+.prose-tl mark { @apply rounded-sm bg-yellow-200 px-0.5 text-inherit dark:bg-yellow-500/30; }
+.prose-tl li:has(> input[type=checkbox]) { @apply list-none -ml-5 py-1; }
+.prose-tl-tasks input[type=checkbox] { @apply cursor-pointer; }
 .prose-tl hr { @apply my-4 border-zinc-200 dark:border-zinc-800; }
 
 .scrollbar-thin::-webkit-scrollbar { width: 8px; height: 8px; }
 .scrollbar-thin::-webkit-scrollbar-thumb { @apply rounded bg-zinc-300 dark:bg-zinc-700; }
+
+/* While a file is dragged over an issue, the editor that takes files stays above the "drop to attach" overlay (z-30), so it can be aimed at. */
+[data-file-drag] [data-file-drop] { @apply z-40 bg-white dark:bg-zinc-950; }
+
+/* Rich-text editor surface (Tiptap); shares .prose-tl with rendered markdown */
+.tl-rich { @apply max-h-[65vh] overflow-y-auto px-3 py-2 outline-none; }
+.tl-rich > :first-child { @apply mt-0; }
+.tl-rich > :last-child { @apply mb-0; }
+.tl-rich p.is-editor-empty:first-child::before { content: attr(data-placeholder); @apply pointer-events-none float-left h-0 text-zinc-400; }
+.tl-rich li > p, .tl-rich td > p, .tl-rich th > p { @apply my-0; }
+.tl-rich ul[data-type=taskList] { @apply list-none pl-1; }
+.tl-rich ul[data-type=taskList] > li { @apply flex items-start gap-2; }
+/* The label is as tall as one line of text (leading-6) and centres the box in it, whatever the font. */
+.tl-rich ul[data-type=taskList] > li > label { @apply flex h-6 shrink-0 select-none items-center; }
+/* Fixed 15px box in the brand colour, nudged up 1px so it sits level with the text's x-height rather than the line's centre. */
+.tl-rich ul[data-type=taskList] > li > label > input { @apply relative m-0 cursor-pointer; top: -1px; width: 15px; height: 15px; accent-color: var(--color-brand-600); }
+.tl-rich ul[data-type=taskList] > li > div { @apply min-w-0 flex-1; }
+/* The text of a checklist item is a paragraph node (the editor needs it to be one); without its margins it sits on the checkbox's line like a span would. */
+.tl-rich ul[data-type=taskList] > li > div > p { @apply my-0; }
+.tl-rich th { @apply bg-zinc-50 text-left font-semibold dark:bg-zinc-800/60; }
+.tl-rich td, .tl-rich th { @apply relative min-w-16 align-top; }
+.tl-rich .selectedCell { @apply bg-brand-500/10; }
+.tl-rich img.ProseMirror-selectednode, .tl-rich hr.ProseMirror-selectednode { @apply outline outline-2 outline-brand-500; }

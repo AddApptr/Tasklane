@@ -4,6 +4,23 @@ import { createSession, randomToken, sha256 } from '../auth.ts';
 import { config } from '../config.ts';
 
 /**
+ * The picture to store for a Google account, or null to fall back to our own initials avatar.
+ * An account without a photo still gets a `picture` claim: a generated tile with only the first letter of the
+ * name. Nothing in the claim or the URL tells the two apart, but Google serves that tile as PNG and every
+ * uploaded photo re-encoded as JPEG. If the check itself fails, keep the URL (the client falls back on its own).
+ */
+export async function googlePicture(url: string | undefined): Promise<string | null | undefined> {
+  if (!url) return url;
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(3000) });
+    const type = res.headers.get('content-type') ?? '';
+    await res.body?.cancel();
+    if (res.ok && type.startsWith('image/png')) return null;
+  } catch {}
+  return url;
+}
+
+/**
  * "Sign in with Google" (OpenID Connect authorization-code flow), restricted to the company's
  * Google Workspace domains. New users from an allowed domain are provisioned on first sign-in.
  */
@@ -120,16 +137,17 @@ export default async function googleRoutes(app: FastifyInstance) {
     if (user && !user.active && (user.password_hash || user.google_sub)) return fail(reply, 'Your account has been deactivated. Ask a workspace admin.');
 
     const role = bootstrapOwner ? 'owner' : (invite?.role ?? google.defaultRole());
+    const picture = await googlePicture(claims.picture);
     if (!user) {
       const uid = id();
-      insert('users', { id: uid, email, name: claims.name || email.split('@')[0], role, color: COLORS[Math.floor(Math.random() * COLORS.length)], google_sub: (claims as any).sub, avatar_url: claims.picture ?? null, created_at: now() });
+      insert('users', { id: uid, email, name: claims.name || email.split('@')[0], role, color: COLORS[Math.floor(Math.random() * COLORS.length)], google_sub: (claims as any).sub, avatar_url: picture ?? null, created_at: now() });
       user = get('SELECT * FROM users WHERE id = ?', [uid])!;
     } else {
       // Claim placeholder users created by the Jira importer (inactive, no password) on first sign-in.
       const claiming = !user.active && !user.password_hash && !user.google_sub;
       update('users', user.id, {
         google_sub: (claims as any).sub,
-        avatar_url: claims.picture,
+        avatar_url: picture,
         active: 1,
         name: claiming && claims.name ? claims.name : undefined,
         role: bootstrapOwner ? 'owner' : claiming ? role : invite ? invite.role : undefined,

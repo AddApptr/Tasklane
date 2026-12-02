@@ -15,6 +15,7 @@ export type AppEvent =
   | { type: 'cycle.updated'; projectId: string; cycleId: string }
   | { type: 'claude.run'; projectId: string; issueId: string; runId: string; status: string }
   | { type: 'claude.event'; projectId: string; issueId: string; runId: string; kind: string; text: string }
+  | { type: 'dev.updated'; projectId: string; issueId: string }
   | { type: 'notification'; userId: string };
 
 class Bus extends EventEmitter {

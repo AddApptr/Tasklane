@@ -23,6 +23,7 @@ import {
   X,
   ArchiveRestore,
   GitPullRequest,
+  Zap,
 } from 'lucide-react';
 import {
   api,
@@ -33,7 +34,8 @@ import {
   useUpdateIssue,
   useUserMap,
   useMe,
-  useModules,
+  useEpics,
+  type Epic,
   type Activity,
   type Comment,
   type Issue,
@@ -47,6 +49,7 @@ import {
   Avatar,
   Button,
   Empty,
+  IMAGE_MIME,
   Markdown,
   MarkdownEditor,
   MenuItem,
@@ -57,18 +60,34 @@ import {
   StateIcon,
   TypeIcon,
   cx,
+  ColorPicker,
+  epicColor,
   estimateLabel,
   fmtDate,
   PRIORITY_LABEL,
   timeAgo,
   toast,
   toastError,
+  type FileUploader,
 } from '../ui';
 import { ProjectIcon } from '../components/appearance';
-import { AssigneePicker, CyclePicker, DatePicker, EstimatePicker, LabelPicker, ModulePicker, PriorityPicker, PropRow, StatePicker, TypePicker } from '../components/properties';
+import { EmojiPicker } from '../components/emoji';
+import { AssigneePicker, CyclePicker, DatePicker, EpicPicker, EstimatePicker, LabelPicker, PriorityPicker, PropRow, StatePicker, TypePicker } from '../components/properties';
 import { ClaudePanel, CLAUDE, RunStatusBadge } from '../components/ClaudePanel';
+import { DevelopmentPanel } from '../components/DevelopmentPanel';
 
 type Ctx = { issue: IssueDetail; project: ProjectDetail; users: Map<string, User>; refresh: () => void };
+
+type Attachment = IssueDetail['attachments'][number];
+/** Store one file as an attachment of the issue (one request per file, max 25 MB). */
+function uploadAttachment(issueKey: string, file: File): Promise<Attachment> {
+  const form = new FormData();
+  form.append('file', file);
+  return api<Attachment>(`/api/issues/${issueKey}/attachments`, { form });
+}
+const isFileDrag = (e: React.DragEvent) => Array.from(e.dataTransfer.types).includes('Files');
+/** True over an editor that takes dropped files itself (it puts them into its text). */
+const overFileEditor = (e: React.DragEvent) => !!(e.target as Element).closest?.('[data-file-drop]');
 
 export function IssuePanel({ issueKey, mode, onClose }: { issueKey: string; mode: 'peek' | 'page'; onClose: () => void }) {
   const { data: issue, isLoading, error } = useIssue(issueKey);
@@ -80,7 +99,7 @@ export function IssuePanel({ issueKey, mode, onClose }: { issueKey: string; mode
     if (mode !== 'peek') return;
     const onKey = (e: KeyboardEvent) => {
       const t = e.target as HTMLElement;
-      if (e.key === 'Escape' && !['INPUT', 'TEXTAREA'].includes(t.tagName) && !document.querySelector('.fixed.inset-0')) onClose();
+      if (e.key === 'Escape' && !['INPUT', 'TEXTAREA'].includes(t.tagName) && !t.isContentEditable && !document.querySelector('.fixed.inset-0')) onClose();
     };
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
@@ -90,6 +109,28 @@ export function IssuePanel({ issueKey, mode, onClose }: { issueKey: string; mode
     qc.invalidateQueries({ queryKey: ['issue', issueKey] });
     qc.invalidateQueries({ queryKey: ['timeline', issueKey] });
     qc.invalidateQueries({ queryKey: ['issues'] });
+  };
+
+  /**
+   * Like Jira: the whole issue takes dropped files as attachments. Over an editor that takes files itself (the
+   * description while it is being edited) the drop belongs to that editor, which puts the file into the text.
+   */
+  const [fileDrag, setFileDrag] = useState<'issue' | 'editor' | null>(null);
+  /** An editor that takes files is open: it stays visible above the overlay, so the overlay's message moves out of its way. */
+  const [fileEditorOpen, setFileEditorOpen] = useState(false);
+  const attach = async (files: File[]) => {
+    if (!issue || !files.length) return;
+    let done = 0;
+    try {
+      for (const f of files) {
+        await uploadAttachment(issue.key, f);
+        done++;
+      }
+    } catch (e) {
+      toastError(e);
+    }
+    if (done) toast(done === 1 ? `Attached ${files[0].name}` : `Attached ${done} files`);
+    refresh();
   };
 
   if (isLoading) {
@@ -120,7 +161,43 @@ export function IssuePanel({ issueKey, mode, onClose }: { issueKey: string; mode
   const peek = mode === 'peek';
 
   return (
-    <div className="flex h-full min-h-0 flex-col">
+    <div
+      className="relative flex h-full min-h-0 flex-col"
+      data-file-drag={fileDrag ?? undefined}
+      onDragOver={(e) => {
+        if (!issue.can_edit || !isFileDrag(e)) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = 'copy';
+        setFileDrag(overFileEditor(e) ? 'editor' : 'issue');
+        setFileEditorOpen(!!e.currentTarget.querySelector('[data-file-drop]'));
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setFileDrag(null);
+      }}
+      onDrop={(e) => {
+        setFileDrag(null);
+        if (!issue.can_edit || !isFileDrag(e)) return;
+        // Never let the browser open the file instead; an editor that takes files has already dealt with its drop.
+        e.preventDefault();
+        if (!overFileEditor(e)) void attach(Array.from(e.dataTransfer.files));
+      }}
+    >
+      {fileDrag && (
+        <>
+          <div className={cx('pointer-events-none absolute inset-0 z-30 bg-white/90 transition-opacity dark:bg-zinc-950/90', fileDrag === 'editor' && 'opacity-60')} />
+          {fileDrag === 'issue' && (
+            <div className={cx('pointer-events-none absolute inset-x-0 z-50 flex justify-center px-4', fileEditorOpen ? 'top-3' : 'top-1/2 -translate-y-1/2')}>
+              <div className={cx('flex items-center gap-3 rounded-xl border-2 border-dashed border-brand-500 bg-white text-left shadow-lg dark:bg-zinc-900', fileEditorOpen ? 'px-4 py-2' : 'px-8 py-6')}>
+                <Paperclip className="size-5 shrink-0 text-brand-600" />
+                <div>
+                  <div className="text-sm font-medium">Drop to attach to {issue.key}</div>
+                  <div className="text-xs text-zinc-500">{fileEditorOpen ? 'Drop on the description to put it into the text instead · max 25 MB' : 'Max 25 MB per file'}</div>
+                </div>
+              </div>
+            </div>
+          )}
+        </>
+      )}
       <Header ctx={ctx} mode={mode} onClose={onClose} />
       <div className="min-h-0 flex-1 overflow-y-auto scrollbar-thin">
         <div className={cx('flex w-full gap-8 px-6 py-5', peek ? 'flex-col' : 'max-w-[1400px] flex-col lg:flex-row lg:px-8')}>
@@ -157,6 +234,7 @@ export function IssuePanel({ issueKey, mode, onClose }: { issueKey: string; mode
             {peek && <StatusBar ctx={ctx} />}
             <DescriptionEditor ctx={ctx} />
             {peek && <PropertiesCard ctx={ctx} />}
+            {peek && <DevelopmentPanel issue={issue} project={project} />}
             <ClaudePanel issue={issue} project={project} onChanged={refresh} />
             <SubIssues ctx={ctx} />
             <Relations ctx={ctx} />
@@ -167,6 +245,7 @@ export function IssuePanel({ issueKey, mode, onClose }: { issueKey: string; mode
             <aside className="w-full shrink-0 space-y-3 lg:sticky lg:top-0 lg:w-[340px] lg:self-start">
               <StatusBar ctx={ctx} />
               <PropertiesCard ctx={ctx} />
+              <DevelopmentPanel issue={issue} project={project} />
               <TimeTracking ctx={ctx} />
             </aside>
           )}
@@ -206,7 +285,7 @@ function Header({ ctx, mode, onClose }: { ctx: Ctx; mode: 'peek' | 'page'; onClo
   };
 
   return (
-    <div className="flex items-center gap-2 border-b border-zinc-200 px-4 py-2.5 dark:border-zinc-800">
+    <div className="flex h-14 shrink-0 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800">
       {mode === 'page' && (
         <Button variant="ghost" size="sm" onClick={onClose} title="Back">
           <ArrowLeft className="size-4" />
@@ -368,7 +447,7 @@ function Header({ ctx, mode, onClose }: { ctx: Ctx; mode: 'peek' | 'page'; onClo
       <Modal open={moveOpen} onClose={() => setMoveOpen(false)} width={420} title={`Move ${issue.key} to…`}>
         <div className="p-3">
           <SelectMenu
-            options={projects.filter((p) => p.key !== project.key && !p.archived && p.my_role && p.my_role !== 'viewer').map((p) => ({ value: p.key, label: p.name, hint: p.key }))}
+            options={projects.filter((p) => p.key !== project.key && !p.archived && !p.source_project_ids && p.my_role && p.my_role !== 'viewer').map((p) => ({ value: p.key, label: p.name, hint: p.key }))}
             value={null}
             onChange={async (k: string) => {
               try {
@@ -386,7 +465,7 @@ function Header({ ctx, mode, onClose }: { ctx: Ctx; mode: 'peek' | 'page'; onClo
             }}
             placeholder="Choose a project…"
           />
-          <p className="px-1 pt-2 text-xs text-zinc-500">The issue gets a new key. Comments, activity and attachments move with it.</p>
+          <p className="px-1 pt-2 text-xs text-zinc-500">The issue gets a new key. Comments, activity, attachments, worklogs, links and its epic move with it; the sprint stays behind.</p>
         </div>
       </Modal>
     </div>
@@ -451,10 +530,27 @@ function DescriptionEditor({ ctx }: { ctx: Ctx }) {
       setSaving(false);
     }
   };
+  /** A checklist box ticked in the rendered description: save just that change. */
+  const tick = async (description: string) => {
+    try {
+      await api(`/api/issues/${issue.key}`, { method: 'PATCH', body: { description } });
+    } catch (e) {
+      toastError(e);
+    } finally {
+      refresh();
+    }
+  };
+  /** A file put into the text is stored as an attachment of the issue; the text refers to it by its address. */
+  const uploadFile: FileUploader = async (file) => {
+    const a = await uploadAttachment(issue.key, file);
+    refresh();
+    return { url: `/api/attachments/${a.id}`, name: a.filename, image: IMAGE_MIME.test(a.mime) };
+  };
   if (editing) {
     return (
-      <div className="space-y-2">
-        <MarkdownEditor autoFocus value={draft} onChange={setDraft} onSubmit={save} minRows={10} placeholder="Describe the issue, acceptance criteria, links…" />
+      <Section title="Description">
+        <div className="space-y-2">
+        <MarkdownEditor autoFocus value={draft} onChange={setDraft} onSubmit={save} minRows={14} uploadFile={uploadFile} placeholder="Describe the issue, acceptance criteria, links… Paste or drop images right into the text." />
         <div className="flex justify-end gap-2">
           <Button
             variant="ghost"
@@ -469,26 +565,40 @@ function DescriptionEditor({ ctx }: { ctx: Ctx }) {
             {saving && <Spinner className="size-3" />} Save <kbd className="text-[10px] opacity-70">⌘↵</kbd>
           </Button>
         </div>
-      </div>
+        </div>
+      </Section>
     );
   }
   return (
-    <div className="group relative">
+    <Section
+      title="Description"
+      actions={
+        issue.can_edit &&
+        issue.description.trim() && (
+          <Button variant="ghost" size="sm" onClick={() => setEditing(true)} title="Edit description">
+            <Pencil className="size-3.5" /> Edit
+          </Button>
+        )
+      }
+    >
       {issue.description.trim() ? (
-        <div onDoubleClick={() => issue.can_edit && setEditing(true)}>
-          <Markdown text={issue.description} />
+        // Like Jira: a click anywhere in the description opens the editor, except on things that act on a click
+        // themselves (links, checklist boxes) and when the click ended a text selection.
+        <div
+          onClick={(e) => {
+            if (!issue.can_edit || (e.target as HTMLElement).closest('a, input, button, summary') || window.getSelection()?.toString()) return;
+            setEditing(true);
+          }}
+          className={cx('-mx-2 -my-1 rounded-md px-2 py-1 transition-colors', issue.can_edit && 'cursor-text hover:bg-zinc-900/5 dark:hover:bg-zinc-800/60')}
+        >
+          <Markdown text={issue.description} onChange={issue.can_edit ? tick : undefined} />
         </div>
       ) : (
         <button disabled={!issue.can_edit} onClick={() => setEditing(true)} className="text-sm text-zinc-400 hover:text-zinc-600">
           {issue.can_edit ? 'Add a description…' : 'No description'}
         </button>
       )}
-      {issue.can_edit && issue.description.trim() && (
-        <button onClick={() => setEditing(true)} className="absolute -right-1 -top-1 hidden rounded-md border border-zinc-200 bg-white p-1 text-zinc-500 shadow-sm group-hover:block dark:border-zinc-700 dark:bg-zinc-900" title="Edit description">
-          <Pencil className="size-3.5" />
-        </button>
-      )}
-    </div>
+    </Section>
   );
 }
 
@@ -524,7 +634,7 @@ function useIssueAction(action: IssueAction, fn: () => void) {
 function QuickActions({ ctx }: { ctx: Ctx }) {
   const { issue } = ctx;
   if (!issue.can_edit) return null;
-  const btn = 'inline-flex h-7 items-center gap-1.5 rounded-md bg-zinc-100 px-2.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-200 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700';
+  const btn = 'inline-flex h-7 items-center gap-1.5 rounded-md bg-zinc-900/[0.06] px-2.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-900/10 dark:bg-zinc-800 dark:text-zinc-200 dark:hover:bg-zinc-700';
   return (
     <div className="-mt-3 flex flex-wrap gap-1.5">
       <button className={btn} onClick={() => fireAction('attach')}>
@@ -546,6 +656,7 @@ const STATUS_TONE: Record<string, string> = {
   started: 'bg-blue-600 text-white hover:bg-blue-700',
   completed: 'bg-green-600 text-white hover:bg-green-700',
   cancelled: 'bg-red-100 text-red-800 hover:bg-red-200 dark:bg-red-500/20 dark:text-red-200',
+  archived: 'bg-zinc-200 text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300',
 };
 
 /** Prominent status dropdown (Jira-style), plus quick priority/estimate glance. */
@@ -559,9 +670,15 @@ function StatusBar({ ctx }: { ctx: Ctx }) {
       <Popover
         width={240}
         trigger={({ toggle }) => (
-          <button disabled={!issue.can_edit} onClick={toggle} className={cx('inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-semibold transition disabled:cursor-default', STATUS_TONE[issue.state.category])}>
-            {issue.state.name}
-            {issue.can_edit && <ChevronDown className="size-4 opacity-80" />}
+          // An archived issue reads as "Archived": its workflow state is kept underneath and comes back on restore.
+          <button
+            disabled={!issue.can_edit || !!issue.archived_at}
+            onClick={toggle}
+            title={issue.archived_at ? `Archived (was ${issue.state.name}). Restore the issue to change its status.` : undefined}
+            className={cx('inline-flex h-8 items-center gap-1.5 rounded-md px-3 text-[13px] font-semibold transition disabled:cursor-default', issue.archived_at ? STATUS_TONE.archived : STATUS_TONE[issue.state.category])}
+          >
+            {issue.archived_at ? <><Archive className="size-3.5" /> Archived</> : issue.state.name}
+            {issue.can_edit && !issue.archived_at && <ChevronDown className="size-4 opacity-80" />}
           </button>
         )}
       >
@@ -635,12 +752,28 @@ function PropertiesCard({ ctx }: { ctx: Ctx }) {
         <PropRow label="Priority"><PriorityPicker variant="row" value={issue.priority} onChange={(v) => set({ priority: v })} disabled={dis} /></PropRow>
         <PropRow label="Labels"><LabelPicker variant="row" project={project} value={issue.label_ids} onChange={(v) => set({ label_ids: v })} disabled={dis} /></PropRow>
         <PropRow label="Type"><TypePicker variant="row" project={project} value={issue.type_id} onChange={(v) => set({ type_id: v })} disabled={dis} /></PropRow>
-        <PropRow label="Parent"><ParentPicker ctx={ctx} /></PropRow>
+        <ParentRow ctx={ctx} />
+        {/* Epics carry a colour that every issue of theirs shows (epic chips on boards, lists and the backlog). */}
+        {!!issue.type?.is_epic && (
+          <PropRow label="Colour">
+            <span className="flex items-center gap-2 px-2">
+              {dis ? (
+                <span className="size-6 rounded-md border border-black/10 dark:border-white/10" style={{ background: epicColor(issue) }} />
+              ) : (
+                <ColorPicker value={epicColor(issue)} onChange={(c) => set({ color: c })} />
+              )}
+              {issue.color && !dis && (
+                <button type="button" onClick={() => set({ color: null })} className="text-xs text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200">
+                  Reset
+                </button>
+              )}
+            </span>
+          </PropRow>
+        )}
       </DetailsCard>
       <DetailsCard id="planning" title="Planning" summary={[sprint, issue.estimate != null && `${estimateLabel(project.estimate_scale, issue.estimate)} pts`, issue.due_date && `due ${fmtDate(issue.due_date)}`].filter(Boolean).join(' · ') || 'Not planned'}>
         <PropRow label="Sprint"><CyclePicker variant="row" project={project} value={issue.cycle_id} onChange={(v) => set({ cycle_id: v })} disabled={dis} /></PropRow>
-        <PropRow label="Epics"><ModulePicker variant="row" project={project} value={issue.module_ids} onChange={(v) => set({ module_ids: v })} disabled={dis} /></PropRow>
-        <PropRow label="Estimate"><EstimatePicker variant="row" project={project} value={issue.estimate} onChange={(v) => set({ estimate: v })} disabled={dis} /></PropRow>
+        <PropRow label="Story points"><EstimatePicker variant="row" project={project} value={issue.estimate} onChange={(v) => set({ estimate: v })} disabled={dis} /></PropRow>
         <PropRow label="Start date"><DatePicker variant="row" value={issue.start_date} onChange={(v) => set({ start_date: v })} disabled={dis} placeholder="None" /></PropRow>
         <PropRow label="Due date"><DatePicker variant="row" value={issue.due_date} onChange={(v) => set({ due_date: v })} disabled={dis} placeholder="None" overdueCheck={!['completed', 'cancelled'].includes(issue.state.category)} /></PropRow>
       </DetailsCard>
@@ -688,16 +821,76 @@ function IssueSearchMenu({ exclude, onPick, placeholder }: { exclude: string[]; 
   );
 }
 
-function ParentPicker({ ctx }: { ctx: Ctx }) {
+/**
+ * The issue this one belongs to. For ordinary issues that is their epic, so the field is called "Epic" and offers the
+ * project's epics. A sub-task, or an issue that already hangs under a non-epic, keeps the general "Parent" field.
+ */
+function ParentRow({ ctx }: { ctx: Ctx }) {
+  const { issue, project } = ctx;
+  const { data: epics = [] } = useEpics(project.key);
+  if (issue.type?.is_epic && !issue.parent) return null; // an epic has no epic
+  const isSubtask = !!project.types.find((t) => t.id === issue.type_id)?.is_subtask;
+  const parentIsEpic = !issue.parent || epics.some((e) => e.id === issue.parent!.id);
+  const asEpic = !isSubtask && !issue.type?.is_epic && parentIsEpic;
+  // A plain parent (e.g. this is a task under a sub-task): Parent stays as it is and Epic shows the one inherited
+  // through it. Picking an epic there makes the epic the parent, so the issue leaves its parent; it asks first.
+  const via = issue.parent && !issue.parent.is_epic && !issue.type?.is_epic ? issue.parent : null;
+  return (
+    <>
+      <PropRow label={asEpic ? 'Epic' : 'Parent'}>
+        <ParentPicker ctx={ctx} epics={asEpic ? epics : undefined} />
+      </PropRow>
+      {via && (
+        <PropRow label="Epic">
+          <InheritedEpicPicker ctx={ctx} via={via.key} disabled={isSubtask} />
+        </PropRow>
+      )}
+    </>
+  );
+}
+
+function InheritedEpicPicker({ ctx, via, disabled }: { ctx: Ctx; via: string; disabled: boolean }) {
+  const { issue, project } = ctx;
+  const update = useUpdateIssue();
+  const qc = useQueryClient();
+  const inherited = issue.inherited_epic ?? null;
+  const pick = (epicId: string | null) => {
+    if (epicId === (inherited?.id ?? null)) return;
+    if (!confirm(epicId ? `Put ${issue.key} directly under this epic? It is taken out of ${via}.` : `Take ${issue.key} out of ${via}? It then has no epic.`)) return;
+    update.mutate({ key: issue.key, patch: { parent_id: epicId } }, { onError: toastError, onSuccess: () => qc.invalidateQueries({ queryKey: ['epics'] }) });
+  };
+  return (
+    <EpicPicker variant="row" project={project} value={inherited?.id ?? null} current={inherited ?? undefined} via={via} onChange={pick} disabled={disabled || !issue.can_edit} />
+  );
+}
+
+function ParentPicker({ ctx, epics }: { ctx: Ctx; epics?: Epic[] }) {
   const { issue } = ctx;
   const update = useUpdateIssue();
-  const set = (parent_id: string | null) => update.mutate({ key: issue.key, patch: { parent_id } }, { onError: toastError });
+  const qc = useQueryClient();
+  const set = (parent_id: string | null) =>
+    update.mutate({ key: issue.key, patch: { parent_id } }, { onError: toastError, onSuccess: () => qc.invalidateQueries({ queryKey: ['epics'] }) });
+  const [q, setQ] = useState('');
+  const needle = q.trim().toLowerCase();
+  const closed = (e: Epic) => e.state_category === 'completed' || e.state_category === 'cancelled';
+  // Done epics only show up when searched for, so the list stays short.
+  const shownEpics = (epics ?? []).filter((e) => e.id !== issue.id && (needle ? e.title.toLowerCase().includes(needle) || e.key.toLowerCase().includes(needle) : !closed(e)));
   return (
     <Popover
       width={340}
       trigger={({ toggle }) => (
         <button disabled={!issue.can_edit} onClick={toggle} className="inline-flex min-h-7 w-full items-center gap-1.5 rounded px-2 py-1 text-left text-sm hover:bg-zinc-100 disabled:pointer-events-none dark:hover:bg-zinc-800">
-          {issue.parent ? (
+          {issue.parent?.is_epic ? (
+            // The epic as a badge in its colour (like the rows and cards); its key is in the tooltip.
+            <span
+              className="inline-flex min-w-0 items-center gap-1.5 rounded px-1.5 py-0.5"
+              style={{ background: `${epicColor(issue.parent)}26`, boxShadow: `inset 0 0 0 1px ${epicColor(issue.parent)}40` }}
+              title={`Epic: ${issue.parent.key} ${issue.parent.title}`}
+            >
+              <Zap className="size-3.5 shrink-0" style={{ color: epicColor(issue.parent) }} fill={epicColor(issue.parent)} />
+              <span className="truncate">{issue.parent.title}</span>
+            </span>
+          ) : issue.parent ? (
             <>
               <span className="shrink-0 text-xs text-zinc-500">{issue.parent.key}</span>
               <span className="truncate">{issue.parent.title}</span>
@@ -710,14 +903,38 @@ function ParentPicker({ ctx }: { ctx: Ctx }) {
     >
       {(close) => (
         <>
-          <IssueSearchMenu
-            exclude={[issue.id, ...issue.children.map((c) => c.id)]}
-            onPick={(i) => {
-              set(i.id);
-              close();
-            }}
-            placeholder="Search for a parent (epic, story…)"
-          />
+          {epics ? (
+            <div>
+              <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search epics…" className="mb-1 w-full rounded-md bg-zinc-100 px-2 py-1.5 text-sm outline-none dark:bg-zinc-800" />
+              <div className="max-h-64 overflow-y-auto scrollbar-thin">
+                {shownEpics.map((e) => (
+                  <button
+                    key={e.id}
+                    onClick={() => {
+                      set(e.id);
+                      close();
+                    }}
+                    title={`${e.key} ${e.title}`}
+                    className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800"
+                  >
+                    <Zap className="size-3.5 shrink-0" style={{ color: epicColor(e) }} fill={epicColor(e)} />
+                    <span className={cx('truncate', closed(e) && 'text-zinc-500')}>{e.title}</span>
+                    {closed(e) && <StateIcon category={e.state_category} color={e.state_color} className="ml-auto size-3.5 shrink-0" />}
+                  </button>
+                ))}
+                {!shownEpics.length && <div className="px-2 py-2 text-xs text-zinc-400">{needle ? 'No matching epic' : 'No open epics'}</div>}
+              </div>
+            </div>
+          ) : (
+            <IssueSearchMenu
+              exclude={[issue.id, ...issue.children.map((c) => c.id)]}
+              onPick={(i) => {
+                set(i.id);
+                close();
+              }}
+              placeholder="Search for a parent issue…"
+            />
+          )}
           {issue.parent && (
             <button
               onClick={() => {
@@ -726,7 +943,7 @@ function ParentPicker({ ctx }: { ctx: Ctx }) {
               }}
               className="mt-1 w-full rounded px-2 py-1.5 text-left text-sm text-red-600 hover:bg-zinc-100 dark:hover:bg-zinc-800"
             >
-              Remove parent
+              {epics ? 'Remove from epic' : 'Remove parent'}
             </button>
           )}
         </>
@@ -844,7 +1061,7 @@ const LINK_LABEL = (kind: string, direction: 'in' | 'out') =>
 
 function Relations({ ctx }: { ctx: Ctx }) {
   const { issue, refresh } = ctx;
-  const [kind, setKind] = useState<'blocks' | 'blocked_by' | 'relates' | 'duplicates'>('relates');
+  const [kind, setKind] = useState<'blocks' | 'blocked_by' | 'relates' | 'duplicates' | 'duplicated_by'>('relates');
   const [open, setOpen] = useState(false);
   const box = useRef<HTMLDivElement>(null);
   useIssueAction('link', () => {
@@ -885,9 +1102,9 @@ function Relations({ ctx }: { ctx: Ctx }) {
             {(close) => (
               <div>
                 <div className="mb-1 flex gap-1 p-1">
-                  {(['relates', 'blocks', 'blocked_by', 'duplicates'] as const).map((k) => (
+                  {(['relates', 'blocks', 'blocked_by', 'duplicates', 'duplicated_by'] as const).map((k) => (
                     <button key={k} onClick={() => setKind(k)} className={cx('rounded px-1.5 py-0.5 text-xs', kind === k ? 'bg-brand-600 text-white' : 'bg-zinc-100 dark:bg-zinc-800')}>
-                      {{ relates: 'Relates to', blocks: 'Blocks', blocked_by: 'Blocked by', duplicates: 'Duplicates' }[k]}
+                      {{ relates: 'Relates to', blocks: 'Blocks', blocked_by: 'Blocked by', duplicates: 'Duplicates', duplicated_by: 'Duplicated by' }[k]}
                     </button>
                   ))}
                 </div>
@@ -954,18 +1171,13 @@ function Attachments({ ctx }: { ctx: Ctx }) {
   const { issue, refresh } = ctx;
   const input = useRef<HTMLInputElement>(null);
   const [uploading, setUploading] = useState(false);
-  const [drag, setDrag] = useState(false);
   useIssueAction('attach', () => input.current?.click());
   if (!issue.attachments.length && !issue.can_edit) return null;
 
   const upload = async (files: FileList | File[]) => {
     setUploading(true);
     try {
-      for (const f of Array.from(files)) {
-        const form = new FormData();
-        form.append('file', f);
-        await api(`/api/issues/${issue.key}/attachments`, { form });
-      }
+      for (const f of Array.from(files)) await uploadAttachment(issue.key, f);
       refresh();
     } catch (e) {
       toastError(e);
@@ -988,24 +1200,12 @@ function Attachments({ ctx }: { ctx: Ctx }) {
       }
     >
       <input ref={input} type="file" multiple hidden onChange={(e) => e.target.files && upload(e.target.files)} />
-      <div
-        onDragOver={(e) => {
-          if (!issue.can_edit) return;
-          e.preventDefault();
-          setDrag(true);
-        }}
-        onDragLeave={() => setDrag(false)}
-        onDrop={(e) => {
-          e.preventDefault();
-          setDrag(false);
-          if (issue.can_edit && e.dataTransfer.files.length) upload(e.dataTransfer.files);
-        }}
-        className={cx('rounded-lg', drag && 'ring-2 ring-brand-500')}
-      >
+      {/* Dropped files are taken by the whole issue panel (see IssuePanel), not just this section. */}
+      <div className="rounded-lg">
         {issue.attachments.length ? (
           <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
             {issue.attachments.map((a) => {
-              const isImg = /^image\/(png|jpe?g|gif|webp)$/.test(a.mime);
+              const isImg = IMAGE_MIME.test(a.mime);
               return (
                 <div key={a.id} className="group relative overflow-hidden rounded-lg border border-zinc-200 dark:border-zinc-800">
                   <a href={`/api/attachments/${a.id}`} target="_blank" rel="noreferrer" className="block">
@@ -1043,7 +1243,7 @@ function Attachments({ ctx }: { ctx: Ctx }) {
           </div>
         ) : (
           <button onClick={() => input.current?.click()} className="w-full rounded-lg border border-dashed border-zinc-300 py-4 text-xs text-zinc-500 hover:bg-zinc-50 dark:border-zinc-700 dark:hover:bg-zinc-900">
-            Drop files here or click to upload (max 25 MB)
+            Drop files anywhere on the issue or click to upload (max 25 MB)
           </button>
         )}
       </div>
@@ -1089,7 +1289,12 @@ function Timeline({ ctx }: { ctx: Ctx }) {
             </button>
           ))}
       </div>
-      {filter === 'comments' && <CommentComposer ctx={ctx} />}
+      {/* On the Comments tab the composer sits above the list (newest first): keep its button clear of the latest comment. */}
+      {filter === 'comments' && (
+        <div className="mb-6">
+          <CommentComposer ctx={ctx} />
+        </div>
+      )}
       <div className="space-y-3">
         {shown.map((it) =>
           it.item === 'comment' ? (
@@ -1119,7 +1324,6 @@ function ActivityItem({ ctx, a }: { ctx: Ctx; a: Activity }) {
   };
   const stateName = (id: string | null) => project.states.find((s) => s.id === id)?.name ?? 'unknown';
   const B = ({ children }: { children: ReactNode }) => <span className="font-medium text-zinc-700 dark:text-zinc-200">{children}</span>;
-  const { data: modules = [] } = useModules(project.key);
 
   let text: ReactNode;
   switch (a.field) {
@@ -1183,18 +1387,22 @@ function ActivityItem({ ctx, a }: { ctx: Ctx; a: Activity }) {
       );
       break;
     }
-    case 'modules': {
-      const { added, removed } = diff(a.old_value, a.new_value);
-      const names = (ids: string[]) => ids.map((id) => modules.find((m) => m.id === id)?.name ?? 'an epic').join(', ');
-      text = (
+    case 'color':
+      text = a.new_value ? (
         <>
-          {added.length > 0 && <>added to <B>{names(added)}</B></>}
-          {added.length > 0 && removed.length > 0 && ' and '}
-          {removed.length > 0 && <>removed from <B>{names(removed)}</B></>}
+          changed the colour to <span className="inline-block size-2.5 rounded-sm align-middle" style={{ background: a.new_value }} />
         </>
+      ) : (
+        <>reset the colour</>
       );
       break;
-    }
+    case 'project':
+      text = <>moved the issue from <B>{a.old_value}</B> to <B>{a.new_value}</B></>;
+      break;
+    case 'modules':
+      // Legacy module-based epics (replaced by epic-type parent issues).
+      text = <>changed the epics</>;
+      break;
     default:
       text = <>changed {a.field.replace(/_id$/, '').replace(/_/g, ' ')}</>;
   }
@@ -1238,8 +1446,11 @@ function CommentItem({ ctx, c, reactions }: { ctx: Ctx; c: Comment; reactions: {
   const isAdmin = me?.user?.role === 'owner' || me?.user?.role === 'admin';
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState(c.body);
+  const mentionUsers = useMemo(() => [...users.values()].filter((u) => u.active && !u.is_bot), [users]);
   const isClaude = c.source === 'claude' || author?.is_bot;
   const isSystem = c.source === 'system';
+  const [reactOpen, setReactOpen] = useState(false);
+  const [showAll, setShowAll] = useState(false);
 
   const react = async (emoji: string) => {
     try {
@@ -1249,7 +1460,7 @@ function CommentItem({ ctx, c, reactions }: { ctx: Ctx; c: Comment; reactions: {
       toastError(e);
     }
   };
-  const grouped = REACTIONS.map((e) => ({ emoji: e, users: reactions.filter((r) => r.emoji === e).map((r) => r.user_id) })).filter((g) => g.users.length);
+  const grouped = [...new Set(reactions.map((r) => r.emoji))].map((e) => ({ emoji: e, users: reactions.filter((r) => r.emoji === e).map((r) => r.user_id) }));
 
   return (
     <div className="flex gap-2.5">
@@ -1262,17 +1473,30 @@ function CommentItem({ ctx, c, reactions }: { ctx: Ctx; c: Comment; reactions: {
           {c.source !== 'web' && <span className="rounded bg-zinc-100 px-1 text-[10px] uppercase text-zinc-500 dark:bg-zinc-800">{c.source}</span>}
           <span className="text-zinc-400" title={new Date(c.created_at).toLocaleString()}>{timeAgo(c.created_at)}</span>
           {c.updated_at !== c.created_at && <span className="text-zinc-400">(edited)</span>}
-          <span className="ml-auto hidden items-center gap-0.5 group-hover:flex">
+          {/* Always laid out and only hidden, with a fixed row height: showing the buttons on hover must not move the text. */}
+          <span className={cx('ml-auto flex h-4 items-center gap-0.5 group-hover:visible', !reactOpen && 'invisible')}>
             <Popover
-              width={190}
+              width={showAll ? 336 : 236}
               align="end"
+              onOpenChange={(o) => {
+                setReactOpen(o);
+                if (!o) setShowAll(false);
+              }}
+              open={reactOpen}
               trigger={({ toggle }) => (
                 <button onClick={toggle} className="rounded p-0.5 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800" title="React">
                   <SmilePlus className="size-3.5" />
                 </button>
               )}
             >
-              {(close) => (
+              {(close) => showAll ? (
+                <EmojiPicker
+                  onPick={(e) => {
+                    react(e);
+                    close();
+                  }}
+                />
+              ) : (
                 <div className="flex gap-1 p-1">
                   {REACTIONS.map((e) => (
                     <button
@@ -1286,6 +1510,9 @@ function CommentItem({ ctx, c, reactions }: { ctx: Ctx; c: Comment; reactions: {
                       {e}
                     </button>
                   ))}
+                  <button onClick={() => setShowAll(true)} className="rounded p-1 text-zinc-400 hover:bg-zinc-100 hover:text-zinc-700 dark:hover:bg-zinc-800" title="More emoji">
+                    <Plus className="size-4" />
+                  </button>
                 </div>
               )}
             </Popover>
@@ -1319,6 +1546,7 @@ function CommentItem({ ctx, c, reactions }: { ctx: Ctx; c: Comment; reactions: {
               value={draft}
               onChange={setDraft}
               minRows={4}
+              mentionUsers={mentionUsers}
               onSubmit={async () => {
                 try {
                   await api(`/api/comments/${c.id}`, { method: 'PATCH', body: { body: draft } });
@@ -1350,7 +1578,24 @@ function CommentItem({ ctx, c, reactions }: { ctx: Ctx; c: Comment; reactions: {
             </div>
           </div>
         ) : (
-          <Markdown text={c.body} />
+          <Markdown
+            text={c.body}
+            mentionUsers={mentionUsers}
+            // Only the author may edit a comment, so only they can tick its checklist boxes.
+            onChange={
+              mine
+                ? async (body) => {
+                    try {
+                      await api(`/api/comments/${c.id}`, { method: 'PATCH', body: { body } });
+                    } catch (e) {
+                      toastError(e);
+                    } finally {
+                      refresh();
+                    }
+                  }
+                : undefined
+            }
+          />
         )}
         {grouped.length > 0 && (
           <div className="mt-1.5 flex flex-wrap gap-1">
@@ -1371,46 +1616,13 @@ function CommentItem({ ctx, c, reactions }: { ctx: Ctx; c: Comment; reactions: {
   );
 }
 
-/** Comment composer with an @mention autocomplete (handle = email local part). */
+/** Comment composer; `@` offers the active people of the workspace (handle = email local part). */
 function CommentComposer({ ctx }: { ctx: Ctx }) {
   const { issue, users, refresh } = ctx;
   const { data: me } = useMe();
   const [body, setBody] = useState('');
-  const [preview, setPreview] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [mention, setMention] = useState<{ q: string; start: number } | null>(null);
-  const [hi, setHi] = useState(0);
-  const ta = useRef<HTMLTextAreaElement>(null);
-
-  const candidates = useMemo(() => {
-    if (!mention) return [];
-    const q = mention.q.toLowerCase();
-    return [...users.values()]
-      .filter((u) => u.active && !u.is_bot && (u.name.toLowerCase().includes(q) || u.email.toLowerCase().startsWith(q)))
-      .slice(0, 6);
-  }, [mention, users]);
-
-  const detect = (value: string, caret: number) => {
-    const before = value.slice(0, caret);
-    const m = /(^|\s)@([a-zA-Z0-9._-]*)$/.exec(before);
-    if (m) setMention({ q: m[2], start: caret - m[2].length - 1 });
-    else setMention(null);
-    setHi(0);
-  };
-
-  const insert = (u: User) => {
-    if (!mention || !ta.current) return;
-    const handle = u.email.split('@')[0];
-    const caret = ta.current.selectionStart;
-    const next = body.slice(0, mention.start) + '@' + handle + ' ' + body.slice(caret);
-    setBody(next);
-    setMention(null);
-    requestAnimationFrame(() => {
-      const pos = mention.start + handle.length + 2;
-      ta.current?.focus();
-      ta.current?.setSelectionRange(pos, pos);
-    });
-  };
+  const mentionUsers = useMemo(() => [...users.values()].filter((u) => u.active && !u.is_bot), [users]);
 
   const submit = async () => {
     if (!body.trim()) return;
@@ -1418,7 +1630,6 @@ function CommentComposer({ ctx }: { ctx: Ctx }) {
     try {
       await api(`/api/issues/${issue.key}/comments`, { body: { body } });
       setBody('');
-      setPreview(false);
       refresh();
     } catch (e) {
       toastError(e);
@@ -1432,70 +1643,11 @@ function CommentComposer({ ctx }: { ctx: Ctx }) {
       <div className="pt-1">
         <Avatar user={me?.user} size={26} />
       </div>
-      <div className="relative min-w-0 flex-1 rounded-lg border border-zinc-200 focus-within:border-brand-500 dark:border-zinc-700">
-        {preview ? (
-          <div className="min-h-20 px-3 py-2">{body.trim() ? <Markdown text={body} /> : <span className="text-sm text-zinc-400">Nothing to preview</span>}</div>
-        ) : (
-          <textarea
-            ref={ta}
-            value={body}
-            rows={3}
-            onChange={(e) => {
-              setBody(e.target.value);
-              detect(e.target.value, e.target.selectionStart);
-            }}
-            onClick={(e) => detect(body, (e.target as HTMLTextAreaElement).selectionStart)}
-            onKeyDown={(e) => {
-              if (mention && candidates.length) {
-                if (e.key === 'ArrowDown') {
-                  e.preventDefault();
-                  return setHi((h) => Math.min(h + 1, candidates.length - 1));
-                }
-                if (e.key === 'ArrowUp') {
-                  e.preventDefault();
-                  return setHi((h) => Math.max(h - 1, 0));
-                }
-                if (e.key === 'Enter' || e.key === 'Tab') {
-                  e.preventDefault();
-                  return insert(candidates[hi]);
-                }
-                if (e.key === 'Escape') return setMention(null);
-              }
-              if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
-                e.preventDefault();
-                submit();
-              }
-            }}
-            placeholder="Leave a comment… Markdown supported, @ to mention"
-            className="block w-full resize-y bg-transparent px-3 py-2 text-sm outline-none"
-          />
-        )}
-        {mention && candidates.length > 0 && !preview && (
-          <div className="absolute bottom-full left-2 z-20 mb-1 w-64 rounded-lg border border-zinc-200 bg-white p-1 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
-            {candidates.map((u, i) => (
-              <button
-                key={u.id}
-                onMouseDown={(e) => {
-                  e.preventDefault();
-                  insert(u);
-                }}
-                onMouseEnter={() => setHi(i)}
-                className={cx('flex w-full items-center gap-2 rounded px-2 py-1 text-left text-sm', i === hi && 'bg-zinc-100 dark:bg-zinc-800')}
-              >
-                <Avatar user={u} size={18} />
-                <span className="truncate">{u.name}</span>
-                <span className="ml-auto text-xs text-zinc-400">@{u.email.split('@')[0]}</span>
-              </button>
-            ))}
-          </div>
-        )}
-        <div className="flex items-center gap-2 border-t border-zinc-100 px-2 py-1.5 dark:border-zinc-800">
-          <button onClick={() => setPreview((p) => !p)} className="text-xs text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200">
-            {preview ? 'Write' : 'Preview'}
-          </button>
-          <span className="text-[11px] text-zinc-400">@name to mention · ⌘↵ to send</span>
-          <Button size="sm" variant="primary" className="ml-auto" disabled={!body.trim() || busy} onClick={submit}>
-            {busy && <Spinner className="size-3" />} Comment
+      <div className="min-w-0 flex-1 space-y-2">
+        <MarkdownEditor value={body} onChange={setBody} onSubmit={submit} minRows={3} mentionUsers={mentionUsers} placeholder="Leave a comment… @ to mention, : for emoji" />
+        <div className="flex justify-end">
+          <Button size="sm" variant="primary" disabled={!body.trim() || busy} onClick={submit}>
+            {busy && <Spinner className="size-3" />} Comment <kbd className="text-[10px] opacity-70">⌘↵</kbd>
           </Button>
         </div>
       </div>

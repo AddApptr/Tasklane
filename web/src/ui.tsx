@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { Suspense, lazy, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from 'react';
 import { createPortal } from 'react-dom';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
@@ -6,6 +6,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Bold,
   Bookmark,
   Bug,
   Check,
@@ -13,17 +14,34 @@ import {
   Circle,
   CircleDashed,
   CircleDot,
+  Code,
+  Heading,
+  Highlighter,
+  Image as ImageIcon,
+  Italic,
   Layers,
+  Lightbulb,
+  Link,
+  List,
+  ListChecks,
+  ListOrdered,
   Minus,
   SignalHigh,
   SignalLow,
   SignalMedium,
   SquareCheck,
+  SquareCode,
+  Strikethrough,
+  Table,
+  TextQuote,
+  Wrench,
   X,
   XCircle,
   Zap,
 } from 'lucide-react';
 import type { Issue, IssueType, Label, Priority, State, StateCategory, User } from './api';
+import { EmojiButton, caretRect, insertAtCaret, useEmojiAutocomplete } from './components/emoji';
+import { HIGHLIGHT_RE, TABLE_TEMPLATE, continueList, indentList, insertBlock, insertLink, isUrl, toggleBlock, toggleCodeBlock, toggleTask, toggleWrap, type Sel } from './mdEditing';
 
 export const cx = (...c: (string | false | null | undefined)[]) => c.filter(Boolean).join(' ');
 
@@ -65,8 +83,18 @@ export function StateIcon({ category, color, className = 'size-4' }: { category:
 export function TypeIcon({ type, className = 'size-4' }: { type: Pick<IssueType, 'icon' | 'color'> | null | undefined; className?: string }) {
   if (!type) return null;
   const style = { color: type.color };
-  const I = { bug: Bug, story: Bookmark, epic: Zap, subtask: Layers, task: SquareCheck }[type.icon] ?? SquareCheck;
+  const I = { bug: Bug, story: Bookmark, epic: Zap, subtask: Layers, task: SquareCheck, research: Lightbulb, maintenance: Wrench }[type.icon] ?? SquareCheck;
   return <I className={className} style={style} />;
+}
+
+/** The Tasklane mark (same drawing as the built-in favicon in index.html): three lanes on a brand-coloured rounded square. */
+export function LogoMark({ className = 'size-6' }: { className?: string }) {
+  return (
+    <svg viewBox="0 0 32 32" className={cx('shrink-0', className)} aria-hidden>
+      <rect width="32" height="32" rx="8" className="fill-brand-600" />
+      <path d="M8 11h16M8 16h11M8 21h7" stroke="white" strokeWidth="3" strokeLinecap="round" />
+    </svg>
+  );
 }
 
 /** Google profile-picture URLs that failed to load this session (expired/revoked) — fall back to initials. */
@@ -129,7 +157,16 @@ export function LabelChip({ label, onRemove }: { label: Pick<Label, 'name' | 'co
       <span className="size-2 shrink-0 rounded-full" style={{ background: label.color }} />
       <span className="truncate">{label.name}</span>
       {onRemove && (
-        <button onClick={onRemove} className="text-zinc-400 hover:text-zinc-700">
+        <button
+          type="button"
+          title={`Remove ${label.name}`}
+          aria-label={`Remove ${label.name}`}
+          onClick={(e) => {
+            e.stopPropagation();
+            onRemove();
+          }}
+          className="text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+        >
           <X className="size-3" />
         </button>
       )}
@@ -217,10 +254,10 @@ export function Popover({ trigger, children, align = 'start', width = 240, open:
       setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && setOpen(false);
-    document.addEventListener('mousedown', onDown);
+    document.addEventListener('mousedown', onDown, true);
     document.addEventListener('keydown', onKey);
     return () => {
-      document.removeEventListener('mousedown', onDown);
+      document.removeEventListener('mousedown', onDown, true);
       document.removeEventListener('keydown', onKey);
     };
   });
@@ -252,13 +289,15 @@ export interface Option<T extends string = string> {
   label: string;
   icon?: ReactNode;
   hint?: string;
+  /** Listed only once something is typed into the search (e.g. completed sprints): available, but not in the way. */
+  searchOnly?: boolean;
 }
 
 /** Searchable single/multi select used for every issue property. */
 export function SelectMenu<T extends string>({ options, value, onChange, multi, placeholder = 'Search…', onCreate }: { options: Option<T>[]; value: T | T[] | null; onChange: (v: any) => void; multi?: boolean; placeholder?: string; onCreate?: (name: string) => void }) {
   const [q, setQ] = useState('');
   const [hi, setHi] = useState(0);
-  const filtered = useMemo(() => options.filter((o) => o.label.toLowerCase().includes(q.toLowerCase())), [options, q]);
+  const filtered = useMemo(() => options.filter((o) => (!o.searchOnly || q.trim()) && o.label.toLowerCase().includes(q.toLowerCase())), [options, q]);
   const selected = new Set(Array.isArray(value) ? value : value ? [value] : []);
   const pick = (o: Option<T>) => {
     if (multi) {
@@ -327,16 +366,17 @@ export function MenuItem({ icon, children, onClick, danger, shortcut }: { icon?:
 }
 
 // ---------- Modal ----------
-export function Modal({ open, onClose, children, width = 640, title }: { open: boolean; onClose: () => void; children: ReactNode; width?: number; title?: ReactNode }) {
+/** `dismissable={false}`: clicking the backdrop or pressing Escape does nothing; only explicit buttons close it. */
+export function Modal({ open, onClose, children, width = 640, title, dismissable = true }: { open: boolean; onClose: () => void; children: ReactNode; width?: number; title?: ReactNode; dismissable?: boolean }) {
   useEffect(() => {
-    if (!open) return;
+    if (!open || !dismissable) return;
     const onKey = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
     document.addEventListener('keydown', onKey);
     return () => document.removeEventListener('keydown', onKey);
-  }, [open, onClose]);
+  }, [open, onClose, dismissable]);
   if (!open) return null;
   return createPortal(
-    <div className="fixed inset-0 z-40 flex items-start justify-center bg-black/30 p-4 pt-[10vh] backdrop-blur-[1px]" onMouseDown={onClose}>
+    <div className="fixed inset-0 z-40 flex items-start justify-center bg-black/30 p-4 pt-[10vh] backdrop-blur-[1px]" onMouseDown={dismissable ? onClose : undefined}>
       <div onMouseDown={(e) => e.stopPropagation()} className="max-h-[80vh] w-full overflow-y-auto rounded-xl border border-zinc-200 bg-white shadow-2xl dark:border-zinc-800 dark:bg-zinc-900" style={{ maxWidth: width }}>
         {title && (
           <div className="flex items-center justify-between border-b border-zinc-100 px-4 py-3 dark:border-zinc-800">
@@ -382,47 +422,600 @@ export function Toaster() {
 
 // ---------- Markdown ----------
 marked.setOptions({ gfm: true, breaks: true });
+// ==text== renders as a highlight (<mark>).
+marked.use({
+  extensions: [
+    {
+      name: 'highlight',
+      level: 'inline',
+      start: (src: string) => {
+        const i = src.indexOf('==');
+        return i === -1 ? undefined : i;
+      },
+      tokenizer(src: string) {
+        const m = HIGHLIGHT_RE.exec(src);
+        if (m) return { type: 'highlight', raw: m[0], tokens: this.lexer.inlineTokens(m[1]) };
+        return undefined;
+      },
+      renderer(token) {
+        return `<mark>${this.parser.parseInline(token.tokens ?? [])}</mark>`;
+      },
+    },
+  ],
+});
 /** Render markdown safely; issue keys like CORE-12 become links. */
-export function Markdown({ text, className }: { text: string; className?: string }) {
+export function renderMarkdownHtml(text: string): string {
+  const linked = text.replace(/(^|[\s(])([A-Z][A-Z0-9]{1,9}-\d+)\b/g, '$1[$2](/issue/$2)');
+  return DOMPurify.sanitize(marked.parse(linked, { async: false }) as string, { ADD_ATTR: ['target'] });
+}
+const MENTION_CLASS = 'rounded bg-brand-50 px-1 py-px font-medium text-brand-700 dark:bg-brand-500/15 dark:text-brand-300';
+/**
+ * Show `@handle` of a known user as a highlighted `@Full Name`, so the writer sees that the mention took. Same rule
+ * as the server (handle = email local part, at the start or after whitespace); code and links are left alone.
+ */
+export function highlightMentions(html: string, users: User[]): string {
+  if (!html.includes('@') || !users.length) return html;
+  const byHandle = new Map(users.map((u) => [u.email.split('@')[0].toLowerCase(), u]));
+  const tpl = document.createElement('template');
+  tpl.innerHTML = html;
+  const walker = document.createTreeWalker(tpl.content, NodeFilter.SHOW_TEXT);
+  const nodes: Text[] = [];
+  while (walker.nextNode()) {
+    const n = walker.currentNode as Text;
+    if (n.data.includes('@') && !n.parentElement?.closest('code, pre, a')) nodes.push(n);
+  }
+  for (const n of nodes) {
+    const frag = document.createDocumentFragment();
+    let last = 0;
+    for (const m of n.data.matchAll(/(^|\s)@([a-zA-Z0-9._-]+)/g)) {
+      const handle = m[2].replace(/[.]+$/, '');
+      const u = byHandle.get(handle.toLowerCase());
+      if (!u) continue;
+      const at = m.index + m[1].length;
+      frag.append(n.data.slice(last, at));
+      const chip = document.createElement('span');
+      chip.className = MENTION_CLASS;
+      chip.title = u.email;
+      chip.textContent = '@' + u.name;
+      frag.append(chip);
+      last = at + 1 + handle.length;
+    }
+    if (!last) continue;
+    frag.append(n.data.slice(last));
+    n.replaceWith(frag);
+  }
+  return tpl.innerHTML;
+}
+/**
+ * Rendered markdown. With `onChange`, checklist boxes can be ticked right here: it receives the markdown with that
+ * one item changed (the caller saves it).
+ */
+export function Markdown({ text, className, onChange, mentionUsers }: { text: string; className?: string; onChange?: (next: string) => void; mentionUsers?: User[] }) {
   const html = useMemo(() => {
-    const linked = text.replace(/(^|[\s(])([A-Z][A-Z0-9]{1,9}-\d+)\b/g, '$1[$2](/issue/$2)');
-    return DOMPurify.sanitize(marked.parse(linked, { async: false }) as string, { ADD_ATTR: ['target'] });
-  }, [text]);
-  return <div className={cx('prose-tl', className)} dangerouslySetInnerHTML={{ __html: html }} />;
+    const out = mentionUsers ? highlightMentions(renderMarkdownHtml(text), mentionUsers) : renderMarkdownHtml(text);
+    // The renderer writes checklist boxes as disabled inputs.
+    return onChange ? out.replace(/(<input\b[^>]*?)\sdisabled(="")?/g, '$1') : out;
+  }, [text, !!onChange, mentionUsers]); // eslint-disable-line react-hooks/exhaustive-deps
+  const onClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const box = e.target as HTMLInputElement;
+    if (!onChange || box.tagName !== 'INPUT' || box.type !== 'checkbox') return;
+    const boxes = [...e.currentTarget.querySelectorAll('input[type=checkbox]')];
+    const next = toggleTask(text, boxes.indexOf(box), box.checked, boxes.length);
+    if (next === null) {
+      // Source and rendering disagree about which lines are checklist items: leave it to the editor.
+      e.preventDefault();
+      toast('Could not tick this box here. Edit the text to change it.');
+      return;
+    }
+    onChange(next);
+  };
+  return <div className={cx('prose-tl', onChange && 'prose-tl-tasks', className)} onClick={onChange ? onClick : undefined} dangerouslySetInnerHTML={{ __html: html }} />;
 }
 
-/** Markdown editor with write/preview tabs; ⌘/Ctrl+Enter submits. */
-export function MarkdownEditor({ value, onChange, onSubmit, placeholder, minRows = 6, autoFocus }: { value: string; onChange: (v: string) => void; onSubmit?: () => void; placeholder?: string; minRows?: number; autoFocus?: boolean }) {
-  const [tab, setTab] = useState<'write' | 'preview'>('write');
+type MdEdit = (s: Sel) => Sel | null;
+
+/** Scroll a textarea so its caret is inside the visible part (setSelectionRange alone does not scroll). */
+function revealCaret(el: HTMLTextAreaElement) {
+  if (el.scrollHeight <= el.clientHeight) return;
+  const c = caretRect(el, el.selectionEnd);
+  const r = el.getBoundingClientRect();
+  const pad = c.height;
+  if (c.top + c.height > r.bottom - pad) el.scrollTop += c.top + c.height - (r.bottom - pad);
+  else if (c.top < r.top + pad) el.scrollTop -= r.top + pad - c.top;
+}
+
+/**
+ * Size a textarea to its content: it starts at its `rows`, grows up to `maxVh` percent of the window height and only
+ * then scrolls inside. `remountKey` re-runs the sizing when the textarea is mounted again (write/preview tabs).
+ */
+export function useAutoGrow(ta: RefObject<HTMLTextAreaElement | null>, value: string, remountKey?: unknown, maxVh = 65) {
+  useLayoutEffect(() => {
+    const el = ta.current;
+    if (!el) return;
+    // Measuring needs height:auto, which shortens the page for a moment; put the scroll offsets back afterwards.
+    const scrolled: [Element, number][] = [];
+    for (let p = el.parentElement; p; p = p.parentElement) if (p.scrollTop) scrolled.push([p, p.scrollTop]);
+    const inner = el.scrollTop;
+    const max = Math.round((window.innerHeight * maxVh) / 100);
+    const border = el.offsetHeight - el.clientHeight;
+    el.style.height = 'auto';
+    const want = el.scrollHeight + border;
+    el.style.height = Math.min(want, max) + 'px';
+    el.style.overflowY = want > max ? 'auto' : 'hidden';
+    el.scrollTop = inner;
+    for (const [p, top] of scrolled) p.scrollTop = top;
+    if (document.activeElement === el) revealCaret(el);
+  }, [ta, value, remountKey, maxVh]);
+}
+
+/**
+ * Formatting commands for a markdown textarea. Edits go through `execCommand('insertText')` so the browser's own
+ * undo/redo keeps working; `onChange` is the fallback where that is unavailable.
+ */
+export function useMarkdownEditing(ta: RefObject<HTMLTextAreaElement | null>, onChange: (v: string) => void) {
+  const run = (fn: MdEdit): boolean => {
+    const el = ta.current;
+    if (!el) return false;
+    const before = el.value;
+    const r = fn({ value: before, start: el.selectionStart, end: el.selectionEnd });
+    if (!r) return false;
+    el.focus();
+    if (r.value !== before) {
+      // Replace only the span that differs.
+      let p = 0;
+      const max = Math.min(before.length, r.value.length);
+      while (p < max && before[p] === r.value[p]) p++;
+      let q = 0;
+      while (q < max - p && before[before.length - 1 - q] === r.value[r.value.length - 1 - q]) q++;
+      const insert = r.value.slice(p, r.value.length - q);
+      el.setSelectionRange(p, before.length - q);
+      let ok = false;
+      try {
+        ok = insert ? document.execCommand('insertText', false, insert) : document.execCommand('delete');
+      } catch {
+        ok = false;
+      }
+      if (!ok || el.value !== r.value) onChange(r.value);
+    }
+    const place = () => {
+      if (el.value !== r.value) return;
+      el.setSelectionRange(r.start, r.end);
+      revealCaret(el);
+    };
+    place();
+    requestAnimationFrame(place);
+    return true;
+  };
+
+  /** Shortcuts and list editing; true when the key was handled. */
+  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>): boolean => {
+    const mod = e.metaKey || e.ctrlKey;
+    let fn: MdEdit | null = null;
+    if (mod && !e.altKey && !e.shiftKey) {
+      const k = e.key.toLowerCase();
+      if (k === 'b') fn = (s) => toggleWrap(s, '**');
+      else if (k === 'i') fn = (s) => toggleWrap(s, '_');
+      else if (k === 'k') fn = (s) => insertLink(s);
+    } else if (mod && !e.altKey && e.shiftKey) {
+      // e.code: the shifted digit keys produce different characters per keyboard layout.
+      if (e.code === 'Digit7') fn = (s) => toggleBlock(s, 'ordered');
+      else if (e.code === 'Digit8') fn = (s) => toggleBlock(s, 'bullet');
+      else if (e.code === 'Digit9') fn = (s) => toggleBlock(s, 'task');
+      else if (e.code === 'KeyX') fn = (s) => toggleWrap(s, '~~');
+      else if (e.code === 'KeyH') fn = (s) => toggleWrap(s, '==');
+      else if (e.code === 'KeyM') fn = (s) => toggleWrap(s, '`', '`', 'code');
+    } else if (e.key === 'Enter' && !mod && !e.altKey && !e.shiftKey && !e.nativeEvent.isComposing) {
+      fn = continueList;
+    } else if (e.key === 'Tab' && !mod && !e.altKey) {
+      fn = (s) => indentList(s, e.shiftKey);
+    }
+    if (!fn) return false;
+    // Decide before touching the DOM, so an edit that does not apply leaves the key to the browser.
+    const el = ta.current;
+    if (!el || !fn({ value: el.value, start: el.selectionStart, end: el.selectionEnd })) return false;
+    e.preventDefault();
+    run(fn);
+    return true;
+  };
+
+  /** Pasting a URL over selected text turns the selection into a link. */
+  const onPaste = (e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+    const el = e.currentTarget;
+    if (el.selectionStart === el.selectionEnd) return;
+    const text = e.clipboardData.getData('text/plain').trim();
+    if (!isUrl(text) || isUrl(el.value.slice(el.selectionStart, el.selectionEnd))) return;
+    e.preventDefault();
+    run((s) => insertLink(s, text));
+  };
+
+  return { run, onKeyDown, onPaste };
+}
+
+const MOD = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform) ? '⌘' : 'Ctrl+';
+
+/** Formatting buttons for a markdown textarea; `run` comes from useMarkdownEditing. */
+export function MarkdownToolbar({ run, className }: { run: (fn: MdEdit) => boolean; className?: string }) {
+  const btn = 'inline-flex size-6 shrink-0 items-center justify-center rounded text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-200';
+  const B = ({ title, fn, children }: { title: string; fn: MdEdit; children: ReactNode }) => (
+    // preventDefault on mousedown keeps focus and selection in the textarea.
+    <button type="button" title={title} aria-label={title} onMouseDown={(e) => e.preventDefault()} onClick={() => run(fn)} className={btn}>
+      {children}
+    </button>
+  );
+  const sep = <span className="mx-0.5 h-4 w-px shrink-0 bg-zinc-200 dark:bg-zinc-700" />;
+  const i = 'size-3.5';
   return (
-    <div className="rounded-md border border-zinc-200 dark:border-zinc-700">
-      <div className="flex gap-1 border-b border-zinc-100 px-1.5 pt-1 text-xs dark:border-zinc-800">
+    <div className={cx('flex flex-wrap items-center gap-0.5', className)} role="toolbar" aria-label="Formatting">
+      <Popover
+        width={170}
+        trigger={({ toggle }) => (
+          <button type="button" title="Text style" aria-label="Text style" onMouseDown={(e) => e.preventDefault()} onClick={toggle} className={btn}>
+            <Heading className={i} />
+          </button>
+        )}
+      >
+        {(close) => (
+          <div className="p-1">
+            {(
+              [
+                ['Normal text', null, 'text-sm'],
+                ['Heading 1', 'h1', 'text-lg font-semibold'],
+                ['Heading 2', 'h2', 'text-base font-semibold'],
+                ['Heading 3', 'h3', 'text-sm font-semibold'],
+              ] as const
+            ).map(([label, kind, cls]) => (
+              <MenuItem
+                key={label}
+                onClick={() => {
+                  close();
+                  run((s) => toggleBlock(s, kind));
+                }}
+              >
+                <span className={cls}>{label}</span>
+              </MenuItem>
+            ))}
+          </div>
+        )}
+      </Popover>
+      {sep}
+      <B title={`Bold (${MOD}B)`} fn={(s) => toggleWrap(s, '**')}><Bold className={i} /></B>
+      <B title={`Italic (${MOD}I)`} fn={(s) => toggleWrap(s, '_')}><Italic className={i} /></B>
+      <B title={`Strikethrough (${MOD}Shift+X)`} fn={(s) => toggleWrap(s, '~~')}><Strikethrough className={i} /></B>
+      <B title={`Highlight (${MOD}Shift+H)`} fn={(s) => toggleWrap(s, '==')}><Highlighter className={i} /></B>
+      {sep}
+      <B title={`Bulleted list (${MOD}Shift+8)`} fn={(s) => toggleBlock(s, 'bullet')}><List className={i} /></B>
+      <B title={`Numbered list (${MOD}Shift+7)`} fn={(s) => toggleBlock(s, 'ordered')}><ListOrdered className={i} /></B>
+      <B title={`Checklist (${MOD}Shift+9)`} fn={(s) => toggleBlock(s, 'task')}><ListChecks className={i} /></B>
+      {sep}
+      <B title={`Link (${MOD}K)`} fn={(s) => insertLink(s)}><Link className={i} /></B>
+      <B title={`Inline code (${MOD}Shift+M)`} fn={(s) => toggleWrap(s, '`', '`', 'code')}><Code className={i} /></B>
+      <B title="Code block" fn={toggleCodeBlock}><SquareCode className={i} /></B>
+      <B title="Quote" fn={(s) => toggleBlock(s, 'quote')}><TextQuote className={i} /></B>
+      <B title="Table" fn={(s) => insertBlock(s, TABLE_TEMPLATE, 2, 8)}><Table className={i} /></B>
+      <B title="Divider" fn={(s) => insertBlock(s, '---')}><Minus className={i} /></B>
+    </div>
+  );
+}
+
+/** `@name` autocomplete for a markdown textarea (handle = email local part). Same wiring as useEmojiAutocomplete. */
+function useMentionAutocomplete(ref: RefObject<HTMLTextAreaElement | null>, value: string, onChange: (v: string) => void, users: User[] | undefined) {
+  const [mention, setMention] = useState<{ q: string; start: number } | null>(null);
+  const [hi, setHi] = useState(0);
+  const candidates = useMemo(() => {
+    if (!mention || !users) return [];
+    const q = mention.q.toLowerCase();
+    return users.filter((u) => u.name.toLowerCase().includes(q) || u.email.toLowerCase().startsWith(q)).slice(0, 6);
+  }, [mention, users]);
+  const onInput = (text: string, caret: number) => {
+    const m = users ? /(^|\s)@([a-zA-Z0-9._-]*)$/.exec(text.slice(0, caret)) : null;
+    setMention(m ? { q: m[2], start: caret - m[2].length - 1 } : null);
+    setHi(0);
+  };
+  const insert = (u: User) => {
+    const el = ref.current;
+    if (!mention || !el) return;
+    const handle = u.email.split('@')[0];
+    onChange(value.slice(0, mention.start) + '@' + handle + ' ' + value.slice(el.selectionStart));
+    const pos = mention.start + handle.length + 2;
+    setMention(null);
+    requestAnimationFrame(() => {
+      el.focus();
+      el.setSelectionRange(pos, pos);
+    });
+  };
+  const onKeyDown = (e: React.KeyboardEvent): boolean => {
+    if (!mention || !candidates.length) return false;
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault();
+      setHi((h) => (e.key === 'ArrowDown' ? Math.min(h + 1, candidates.length - 1) : Math.max(h - 1, 0)));
+      return true;
+    }
+    if ((e.key === 'Enter' && !e.metaKey && !e.ctrlKey) || e.key === 'Tab') {
+      e.preventDefault();
+      insert(candidates[hi]);
+      return true;
+    }
+    if (e.key === 'Escape') {
+      e.stopPropagation();
+      setMention(null);
+      return true;
+    }
+    return false;
+  };
+  const popup =
+    mention && candidates.length > 0 ? (
+      <div className="absolute bottom-full left-2 z-20 mb-1 w-64 rounded-lg border border-zinc-200 bg-white p-1 shadow-lg dark:border-zinc-700 dark:bg-zinc-900">
+        {candidates.map((u, i) => (
+          <button
+            type="button"
+            key={u.id}
+            onMouseDown={(e) => {
+              e.preventDefault();
+              insert(u);
+            }}
+            onMouseEnter={() => setHi(i)}
+            className={cx('flex w-full items-center gap-2 rounded px-2 py-1 text-left text-sm', i === hi && 'bg-zinc-100 dark:bg-zinc-800')}
+          >
+            <Avatar user={u} size={18} />
+            <span className="truncate">{u.name}</span>
+            <span className="ml-auto text-xs text-zinc-400">@{u.email.split('@')[0]}</span>
+          </button>
+        ))}
+      </div>
+    ) : null;
+  return { onInput, onKeyDown, popup, close: () => setMention(null) };
+}
+
+// The rich-text editor (Tiptap) is a separate chunk, loaded the first time an editor opens.
+const RichEditor = lazy(() => import('./components/RichEditor'));
+type EditorMode = 'rich' | 'markdown';
+const EDITOR_MODE_KEY = 'tl-editor-mode';
+const savedEditorMode = (): EditorMode => {
+  try {
+    return localStorage.getItem(EDITOR_MODE_KEY) === 'markdown' ? 'markdown' : 'rich';
+  } catch {
+    return 'rich';
+  }
+};
+
+/** What an editor gets back for a file it handed over to be stored. */
+export type UploadedFile = { url: string; name: string; image: boolean };
+/** Stores a file that was dropped, pasted or picked in an editor. Rejects (with a message to show) when it cannot. */
+export type FileUploader = (file: File) => Promise<UploadedFile>;
+/** The image types the server serves inline, so the only ones that can be embedded. */
+export const IMAGE_MIME = /^image\/(png|jpe?g|gif|webp)$/;
+/** What the toolbar's file picker offers: the images that can be embedded, and PDFs, which go into the text as a link. */
+export const PICKER_ACCEPT = 'image/png,image/jpeg,image/gif,image/webp,application/pdf,.pdf';
+/** A file name as link text or alt text: without the characters that would end either early. */
+export const fileLabel = (name: string) => name.replace(/[[\]\\\s]+/g, ' ').trim() || 'file';
+/** Markdown for an uploaded file: the image itself, or a link for every other kind of file. */
+export const uploadedMarkdown = (f: UploadedFile) => `${f.image ? '!' : ''}[${fileLabel(f.name)}](${f.url})`;
+const isFileDrag = (e: { dataTransfer: DataTransfer | null }) => !!e.dataTransfer && Array.from(e.dataTransfer.types).includes('Files');
+/** Files on the clipboard that are the whole point of the paste (a screenshot), not a picture that comes along with copied text or cells. */
+export const pastedFiles = (data: DataTransfer | null): File[] => (data && data.files.length && !data.getData('text/plain') ? Array.from(data.files) : []);
+
+type MarkdownEditorProps = {
+  value: string;
+  onChange: (v: string) => void;
+  onSubmit?: () => void;
+  placeholder?: string;
+  minRows?: number;
+  autoFocus?: boolean;
+  mentionUsers?: User[];
+  /** With it the editor takes files: an image button in the toolbar, pasted screenshots, files dropped on it. */
+  uploadFile?: FileUploader;
+};
+/** The editor that is mounted puts its "insert these files at the caret" here, for drops that land beside the text (toolbar, padding). */
+type FileSink = { current: ((files: File[]) => void) | null };
+
+/**
+ * Editor for markdown fields (descriptions, comments). Opens as rich text; "Markdown" switches to the source with
+ * write/preview tabs, and the choice is remembered. Text the rich editor would reformat opens as markdown.
+ * ⌘/Ctrl+Enter submits in both.
+ */
+export function MarkdownEditor(props: MarkdownEditorProps) {
+  const [mode, setModeState] = useState<EditorMode>(savedEditorMode);
+  /** The rich editor declined this text (it would not survive a round trip); `force` overrides that. */
+  const [unsafe, setUnsafe] = useState(false);
+  const [force, setForce] = useState(false);
+  const setMode = (m: EditorMode) => {
+    setModeState(m);
+    try {
+      localStorage.setItem(EDITOR_MODE_KEY, m);
+    } catch {
+      /* private mode: the choice just is not remembered */
+    }
+  };
+  const switchBtn = 'rounded px-1.5 py-0.5 text-xs text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 dark:hover:bg-zinc-800 dark:hover:text-zinc-200';
+  const rich = mode === 'rich' && (!unsafe || force);
+  const sink = useRef<((files: File[]) => void) | null>(null);
+  const [over, setOver] = useState(false);
+  const takesFiles = !!props.uploadFile;
+  return (
+    <div
+      // `data-file-drop` tells a surrounding drop zone (the issue panel) that files dropped here are not its to attach.
+      data-file-drop={takesFiles ? '' : undefined}
+      onDragOver={(e) => {
+        if (!takesFiles || !isFileDrag(e)) return;
+        e.preventDefault();
+        setOver(true);
+      }}
+      onDragLeave={(e) => {
+        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) setOver(false);
+      }}
+      onDrop={(e) => {
+        setOver(false);
+        if (!takesFiles || !isFileDrag(e)) return;
+        // Already prevented: the rich editor took the drop and placed the files where they were dropped.
+        const handled = e.defaultPrevented;
+        e.preventDefault();
+        if (!handled) sink.current?.(Array.from(e.dataTransfer.files));
+      }}
+      className={cx('relative rounded-md border border-zinc-200 focus-within:border-brand-500 dark:border-zinc-700', over && 'border-brand-500 ring-2 ring-brand-500')}
+    >
+      {over && <div className="pointer-events-none absolute right-2 top-9 z-10 rounded bg-brand-600 px-2 py-0.5 text-xs font-medium text-white shadow">Drop to insert here</div>}
+      {rich ? (
+        <Suspense fallback={<div className="flex items-center gap-2 px-3 py-2 text-sm text-zinc-400" style={{ minHeight: (props.minRows ?? 6) * 24 + 48 }}><Spinner className="size-3" /> Loading editor…</div>}>
+          <RichEditor
+            {...props}
+            force={force}
+            fileSink={sink}
+            onUnsafe={() => setUnsafe(true)}
+            trailing={
+              <button type="button" className={switchBtn} title="Edit the markdown source" onClick={() => setMode('markdown')}>
+                Markdown
+              </button>
+            }
+          />
+        </Suspense>
+      ) : (
+        <SourceEditor
+          {...props}
+          fileSink={sink}
+          notice={mode === 'rich' && unsafe ? 'Opened as Markdown: this text has formatting the rich-text editor would change.' : undefined}
+          trailing={
+            <button
+              type="button"
+              className={switchBtn}
+              title={unsafe ? 'Open in the rich-text editor anyway (some formatting will be rewritten)' : 'Switch to the rich-text editor'}
+              onClick={() => {
+                setForce(true);
+                setMode('rich');
+              }}
+            >
+              Rich text
+            </button>
+          }
+        />
+      )}
+    </div>
+  );
+}
+
+/** The markdown source: formatting toolbar and write/preview tabs over a textarea. */
+function SourceEditor({ value, onChange, onSubmit, placeholder, minRows = 6, autoFocus, mentionUsers, trailing, notice, uploadFile, fileSink }: MarkdownEditorProps & { trailing?: ReactNode; notice?: string; fileSink?: FileSink }) {
+  const [tab, setTab] = useState<'write' | 'preview'>('write');
+  const ta = useRef<HTMLTextAreaElement>(null);
+  const picker = useRef<HTMLInputElement>(null);
+  const [uploading, setUploading] = useState(0);
+  /** The text as it is when an upload finishes, which is later than when it started. */
+  const latest = useRef(value);
+  latest.current = value;
+  const insertFiles = async (files: File[]) => {
+    if (!uploadFile || !files.length) return;
+    setUploading((n) => n + files.length);
+    for (const f of files) {
+      try {
+        const md = uploadedMarkdown(await uploadFile(f));
+        const el = ta.current;
+        const text = el ? el.value : latest.current;
+        const before = text.slice(0, el ? el.selectionStart : text.length);
+        // An image or link of its own, not glued to the word before it.
+        insertAtCaret(el, text, (before && !/\s$/.test(before) ? ' ' : '') + md + ' ', onChange);
+      } catch (e) {
+        toastError(e);
+      } finally {
+        setUploading((n) => n - 1);
+      }
+    }
+  };
+  const insert = useRef(insertFiles);
+  insert.current = insertFiles;
+  useEffect(() => {
+    if (!fileSink) return;
+    const fn = (files: File[]) => void insert.current(files);
+    fileSink.current = fn;
+    return () => {
+      if (fileSink.current === fn) fileSink.current = null;
+    };
+  }, [fileSink]);
+  const emoji = useEmojiAutocomplete(ta, value, onChange);
+  const mention = useMentionAutocomplete(ta, value, onChange, mentionUsers);
+  const md = useMarkdownEditing(ta, onChange);
+  useAutoGrow(ta, value, tab);
+  return (
+    <>
+      <div className="flex flex-wrap items-center gap-x-1 border-b border-zinc-100 px-1.5 pt-1 text-xs dark:border-zinc-800">
         {(['write', 'preview'] as const).map((t) => (
-          <button key={t} onClick={() => setTab(t)} className={cx('rounded-t px-2 py-1 capitalize', tab === t ? 'bg-zinc-100 font-medium dark:bg-zinc-800' : 'text-zinc-500')}>
+          <button key={t} type="button" onClick={() => setTab(t)} className={cx('rounded-t px-2 py-1 capitalize', tab === t ? 'bg-zinc-100 font-medium dark:bg-zinc-800' : 'text-zinc-500')}>
             {t}
           </button>
         ))}
-        <span className="ml-auto self-center pr-1 text-zinc-400">Markdown supported</span>
+        {tab === 'write' && (
+          <>
+            <MarkdownToolbar run={md.run} className="mb-0.5 ml-1" />
+            <EmojiButton className="mb-0.5 size-6" onPick={(e) => insertAtCaret(ta.current, value, e, onChange)} />
+            {uploadFile && (
+              <>
+                <button
+                  type="button"
+                  title="Image or PDF (or paste / drop a file)"
+                  aria-label="Image or PDF"
+                  disabled={uploading > 0}
+                  onMouseDown={(e) => e.preventDefault()}
+                  onClick={() => picker.current?.click()}
+                  className="mb-0.5 inline-flex size-6 shrink-0 items-center justify-center rounded text-zinc-500 hover:bg-zinc-100 hover:text-zinc-800 disabled:opacity-60 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                >
+                  {uploading > 0 ? <Spinner className="size-3" /> : <ImageIcon className="size-3.5" />}
+                </button>
+                <input
+                  ref={picker}
+                  type="file"
+                  accept={PICKER_ACCEPT}
+                  multiple
+                  hidden
+                  onChange={(e) => {
+                    void insertFiles(Array.from(e.target.files ?? []));
+                    e.target.value = '';
+                  }}
+                />
+              </>
+            )}
+          </>
+        )}
+        <span className="mb-0.5 ml-auto flex items-center">{trailing}</span>
       </div>
+      {notice && <div className="border-b border-zinc-100 bg-amber-50 px-3 py-1 text-xs text-amber-800 dark:border-zinc-800 dark:bg-amber-950/40 dark:text-amber-200">{notice}</div>}
       {tab === 'write' ? (
         <textarea
+          ref={ta}
           autoFocus={autoFocus}
           value={value}
-          onChange={(e) => onChange(e.target.value)}
+          onChange={(e) => {
+            onChange(e.target.value);
+            emoji.onInput(e.target.value, e.target.selectionStart);
+            mention.onInput(e.target.value, e.target.selectionStart);
+          }}
+          onClick={(e) => mention.onInput(value, e.currentTarget.selectionStart)}
+          onBlur={() => {
+            emoji.close();
+            mention.close();
+          }}
+          onPaste={(e) => {
+            const files = uploadFile ? pastedFiles(e.clipboardData) : [];
+            if (!files.length) return md.onPaste(e);
+            e.preventDefault();
+            void insertFiles(files);
+          }}
           onKeyDown={(e) => {
+            if (emoji.onKeyDown(e) || mention.onKeyDown(e)) return;
             if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && onSubmit) {
               e.preventDefault();
               onSubmit();
+              return;
             }
+            md.onKeyDown(e);
           }}
           rows={minRows}
           placeholder={placeholder}
-          className="block w-full resize-y bg-transparent px-3 py-2 font-mono text-[13px] outline-none"
+          className="block w-full resize-none bg-transparent px-3 py-2 font-mono text-[13px] outline-none"
         />
       ) : (
         <div className="min-h-24 px-3 py-2">{value.trim() ? <Markdown text={value} /> : <span className="text-zinc-400">Nothing to preview</span>}</div>
       )}
-    </div>
+      {emoji.popup}
+      {mention.popup}
+    </>
   );
 }
 
@@ -476,6 +1069,30 @@ export const ESTIMATE_SCALES: Record<string, { value: number; label: string }[]>
 export const estimateLabel = (scale: string, v: number | null) => (v == null ? '' : (ESTIMATE_SCALES[scale]?.find((e) => e.value === v)?.label ?? String(v)));
 
 export const COLOR_SWATCHES = ['#ef4444', '#f97316', '#f59e0b', '#eab308', '#84cc16', '#22c55e', '#14b8a6', '#06b6d4', '#0ea5e9', '#3b82f6', '#6366f1', '#8b5cf6', '#a855f7', '#d946ef', '#ec4899', '#64748b'];
+/** Colours an epic gets until someone picks one: chosen by its id, so it stays put and neighbours tend to differ. */
+const EPIC_DEFAULTS = ['#a855f7', '#3b82f6', '#14b8a6', '#f97316', '#ec4899', '#22c55e', '#6366f1', '#eab308', '#06b6d4', '#ef4444'];
+export function epicColor(epic: { id: string; color?: string | null }): string {
+  if (epic.color) return epic.color;
+  let h = 0;
+  for (const ch of epic.id) h = (h * 31 + ch.charCodeAt(0)) | 0;
+  return EPIC_DEFAULTS[Math.abs(h) % EPIC_DEFAULTS.length];
+}
+
+/** An issue's epic as a small chip in the epic's colour (list rows, board cards, the planning view). */
+export function EpicChip({ epic, className, via }: { epic: { id: string; key: string; title: string; color?: string | null }; className?: string; /** Inherited through this parent (its key): dimmed with a dashed edge, like the epic picker. */ via?: string }) {
+  const c = epicColor(epic);
+  return (
+    <span
+      className={cx('inline-flex min-w-0 shrink-0 items-center gap-1 truncate rounded px-1.5 text-[11px] font-medium text-zinc-700 dark:text-zinc-200', via && 'border border-dashed opacity-70', className)}
+      style={via ? { background: `${c}14`, borderColor: `${c}80` } : { background: `${c}26`, boxShadow: `inset 0 0 0 1px ${c}40` }}
+      title={`Epic: ${epic.key} ${epic.title}${via ? ` (via ${via})` : ''}`}
+    >
+      <Zap className="size-2.5 shrink-0" style={{ color: c }} fill={c} />
+      <span className="truncate">{epic.title}</span>
+    </span>
+  );
+}
+
 /** Tailwind-ish palette: each hue at 400/500/600/700, plus neutrals. */
 const PALETTE: { name: string; shades: string[] }[] = [
   { name: 'Red', shades: ['#f87171', '#ef4444', '#dc2626', '#b91c1c'] },
@@ -515,7 +1132,7 @@ export const contrastText = (hex: string) => {
   return 0.299 * r + 0.587 * g + 0.114 * b > 160 ? '#18181b' : '#ffffff';
 };
 
-export function ColorPicker({ value, onChange, showValue }: { value: string; onChange: (c: string) => void; showValue?: boolean }) {
+export function ColorPicker({ value, onChange, showValue, swatchClassName }: { value: string; onChange: (c: string) => void; showValue?: boolean; swatchClassName?: string }) {
   const [hex, setHex] = useState(value);
   const [recent, setRecent] = useState<string[]>([]);
   const native = useRef<HTMLInputElement>(null);
@@ -552,7 +1169,7 @@ export function ColorPicker({ value, onChange, showValue }: { value: string; onC
           className={cx('inline-flex items-center gap-1.5 rounded-md', showValue && 'h-8 border border-zinc-200 pl-1 pr-2 text-xs font-mono text-zinc-600 hover:bg-zinc-50 dark:border-zinc-700 dark:text-zinc-300 dark:hover:bg-zinc-800')}
           title="Pick a colour"
         >
-          <span className="size-6 rounded-md border border-black/10 shadow-inner dark:border-white/10" style={{ background: value }} />
+          <span className={cx('border border-black/10 shadow-inner dark:border-white/10', swatchClassName ?? 'size-6 rounded-md')} style={{ background: value }} />
           {showValue && value}
         </button>
       )}

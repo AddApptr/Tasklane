@@ -4,12 +4,12 @@ import { getSetting } from '../db.ts';
 
 const exec = promisify(execFile);
 
-export async function git(cwd: string, args: string[], opts: { timeoutMs?: number } = {}) {
+export async function git(cwd: string, args: string[], opts: { timeoutMs?: number; env?: Record<string, string> } = {}) {
   const { stdout } = await exec('git', args, {
     cwd,
     timeout: opts.timeoutMs ?? 5 * 60_000,
     maxBuffer: 32 * 1024 * 1024,
-    env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+    env: { ...process.env, GIT_TERMINAL_PROMPT: '0', ...opts.env },
   });
   return stdout.trim();
 }

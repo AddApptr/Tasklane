@@ -1,6 +1,6 @@
 import { useState, type ReactNode } from 'react';
-import { CalendarCheck, CalendarClock, ChevronLeft, ChevronRight, CircleDot, Filter, FolderKanban, Gauge, Layers3, RefreshCcw, SlidersHorizontal, Tag, User as UserIcon, X } from 'lucide-react';
-import { useModulesOf, type IssueFilters, type Project, type ProjectDetail, type StateCategory, type User } from '../../api';
+import { CalendarCheck, CalendarClock, ChevronLeft, ChevronRight, CircleDot, Filter, FolderKanban, Gauge, Zap, RefreshCcw, SlidersHorizontal, Tag, User as UserIcon, X } from 'lucide-react';
+import { useEpicsOf, type IssueFilters, type Project, type ProjectDetail, type StateCategory, type User } from '../../api';
 import { Avatar, ESTIMATE_SCALES, Popover, PRIORITIES, PRIORITY_LABEL, PriorityIcon, SelectMenu, StateIcon, Toggle, TypeIcon, cx, fmtDate, type Option } from '../../ui';
 import { DEFAULT_DISPLAY, DISPLAY_LABELS, type DisplayProps, type GroupBy } from './shared';
 
@@ -61,9 +61,7 @@ export interface FilterScope {
 /** Option lists for each filter property, resolved from project metadata and users. */
 function useFilterOptions({ project, projects, details, users, me }: FilterScope) {
   const scope = project ? [project] : details;
-  const modules = useModulesOf(scope.map((p) => p.key));
-  const multiProject = !project && scope.length > 1;
-  const keyOf = new Map(scope.map((p) => [p.id, p.key]));
+  const epics = useEpicsOf(scope.map((p) => p.key));
   const opts: Partial<Record<FilterKey, FilterDef>> = {};
   const sel = (label: string, icon: ReactNode, options: Option[], multi = true): FilterDef => ({ label, icon, kind: 'select', multi, options });
 
@@ -103,9 +101,9 @@ function useFilterOptions({ project, projects, details, users, me }: FilterScope
     false,
   );
   if (scope.length)
-    opts.epic = sel('Epic', <Layers3 className="size-4 text-zinc-500" />, [
+    opts.epic = sel('Epic', <Zap className="size-4 text-zinc-500" />, [
       { value: 'none', label: 'No epic' },
-      ...modules.map((m) => ({ value: m.id, label: m.name, hint: multiProject ? keyOf.get(m.project_id) : m.status.replace('_', ' ') })),
+      ...epics.map((e) => ({ value: e.id, label: e.title, hint: e.key })),
     ]);
   const scales = [...new Set((scope.length ? scope : [{ estimate_scale: 'fibonacci' }]).map((p) => p.estimate_scale))];
   const points = uniqBy(scales.flatMap((sc) => ESTIMATE_SCALES[sc] ?? []), (e) => String(e.value)).sort((a, b) => a.value - b.value);
@@ -118,10 +116,26 @@ function useFilterOptions({ project, projects, details, users, me }: FilterScope
   return opts;
 }
 
+/** Everything but the display settings and the locked keys. */
+function clearedFilters(filters: IssueFilters, locked: (keyof IssueFilters)[]): IssueFilters {
+  const next: IssueFilters = { groupBy: filters.groupBy, orderBy: filters.orderBy, showSubIssues: filters.showSubIssues, showEpics: filters.showEpics };
+  for (const k of locked) (next as any)[k] = filters[k];
+  return next;
+}
+
+/**
+ * Options plus an entry for every selected value that no longer exists (a deleted label, state, …),
+ * so a stale filter stays visible and can be deselected instead of trapping the user.
+ */
+function withStale(options: Option[], selected: string[]): Option[] {
+  const stale = selected.filter((v) => !options.some((o) => o.value === v));
+  return stale.length ? [...options, ...stale.map((v) => ({ value: v, label: `${v} (deleted)`, icon: <Tag className="size-3.5 text-zinc-400" /> }))] : options;
+}
+
 /** Keys hidden from the menu: locked ones, and those made redundant by a locked key. */
 function hiddenKeys(locked: (keyof IssueFilters)[]): string[] {
   const out: string[] = [...locked];
-  if (locked.includes('module')) out.push('epic');
+  if (locked.includes('parent')) out.push('epic');
   if (locked.includes('state')) out.push('status');
   return out;
 }
@@ -185,25 +199,41 @@ export function FiltersMenu({ filters, locked, onChange, scope }: { filters: Iss
           ) : (
             <SelectMenu
               multi={def.multi}
-              options={def.options}
+              options={withStale(def.options, Array.isArray(filters[section]) ? (filters[section] as string[]) : filters[section] ? [filters[section] as string] : [])}
               value={(filters[section] as any) ?? (def.multi ? [] : null)}
               onChange={(v) => onChange({ ...filters, [section]: def.multi ? v : filters[section] === v ? undefined : v })}
             />
           )}
         </div>
       ) : (
-        keys.map((k) => {
-          const v = filters[k];
-          const n = Array.isArray(v) ? v.length : v ? 1 : 0;
-          return (
-            <button key={k} onClick={() => setSection(k)} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800">
-              {opts[k]!.icon}
-              <span className="flex-1">{opts[k]!.label}</span>
-              {n > 0 && <span className="rounded-full bg-brand-600 px-1.5 text-[10px] text-white">{n}</span>}
-              <ChevronRight className="size-3.5 text-zinc-400" />
-            </button>
-          );
-        })
+        <div>
+          {keys.map((k) => {
+            const v = filters[k];
+            const n = Array.isArray(v) ? v.length : v ? 1 : 0;
+            return (
+              <button key={k} onClick={() => setSection(k)} className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm hover:bg-zinc-100 dark:hover:bg-zinc-800">
+                {opts[k]!.icon}
+                <span className="flex-1">{opts[k]!.label}</span>
+                {n > 0 && <span className="rounded-full bg-brand-600 px-1.5 text-[10px] text-white">{n}</span>}
+                <ChevronRight className="size-3.5 text-zinc-400" />
+              </button>
+            );
+          })}
+          {count > 0 && (
+            <div className="mt-1 border-t border-zinc-100 pt-1 dark:border-zinc-800">
+              <button
+                onClick={() => {
+                  onChange(clearedFilters(filters, locked));
+                  setOpen(false);
+                }}
+                className="flex w-full items-center gap-2 rounded px-2 py-1.5 text-left text-sm text-zinc-600 hover:bg-zinc-100 dark:text-zinc-300 dark:hover:bg-zinc-800"
+              >
+                <X className="size-4 text-zinc-500" />
+                <span className="flex-1">Clear all filters</span>
+              </button>
+            </div>
+          )}
+        </div>
       )}
     </Popover>
   );
@@ -220,7 +250,7 @@ export function FilterChips({ filters, locked, onChange, scope }: { filters: Iss
     const vals = Array.isArray(v) ? v : v ? [v] : [];
     if (!vals.length) continue;
     const def = opts[k]!;
-    const names = vals.map((x) => (def.kind === 'date' ? dateValueLabel(x, def.options) : (def.options.find((o) => o.value === x)?.label ?? x)));
+    const names = vals.map((x) => (def.kind === 'date' ? dateValueLabel(x, def.options) : (def.options.find((o) => o.value === x)?.label ?? `${x} (deleted)`)));
     chips.push(
       <span key={k} className="inline-flex items-center gap-1 rounded-md border border-zinc-200 bg-white px-2 py-0.5 text-xs dark:border-zinc-700 dark:bg-zinc-900">
         <span className="text-zinc-500">{opts[k]!.label}:</span>
@@ -241,15 +271,10 @@ export function FilterChips({ filters, locked, onChange, scope }: { filters: Iss
       </span>,
     );
   if (!chips.length) return null;
-  const clear = () => {
-    const next: IssueFilters = { groupBy: filters.groupBy, orderBy: filters.orderBy, showSubIssues: filters.showSubIssues };
-    for (const k of locked) (next as any)[k] = filters[k];
-    onChange(next);
-  };
   return (
     <div className="flex flex-wrap items-center gap-1.5 border-b border-zinc-100 px-4 py-2 dark:border-zinc-800">
       {chips}
-      <button onClick={clear} className="text-xs text-zinc-500 hover:underline">Clear all</button>
+      <button onClick={() => onChange(clearedFilters(filters, locked))} className="text-xs text-zinc-500 hover:underline">Clear all</button>
     </div>
   );
 }
@@ -270,7 +295,8 @@ const ORDER_OPTIONS: { value: NonNullable<IssueFilters['orderBy']>; label: strin
   { value: 'created', label: 'Last created' },
 ];
 
-export function DisplayMenu({ filters, onChange, display, onDisplay, hasProject, layout }: { filters: IssueFilters; onChange: (f: IssueFilters) => void; display: DisplayProps; onDisplay: (d: DisplayProps) => void; hasProject: boolean; layout: string }) {
+/** `properties` limits the display-property toggles to those the calling view can actually show. */
+export function DisplayMenu({ filters, onChange, display, onDisplay, hasProject, layout, hasEpics, properties }: { filters: IssueFilters; onChange: (f: IssueFilters) => void; display: DisplayProps; onDisplay: (d: DisplayProps) => void; hasProject: boolean; layout: string; hasEpics?: boolean; properties?: (keyof DisplayProps)[] }) {
   const seg = <T extends string>(items: { value: T; label: string; needsProject?: boolean }[], value: T, set: (v: T) => void) => (
     <div className="flex flex-wrap gap-1">
       {items
@@ -304,10 +330,16 @@ export function DisplayMenu({ filters, onChange, display, onDisplay, hasProject,
           {seg(ORDER_OPTIONS, filters.orderBy ?? 'position', (v) => onChange({ ...filters, orderBy: v }))}
         </div>
         <Toggle checked={filters.showSubIssues !== false} onChange={(v) => onChange({ ...filters, showSubIssues: v })} label="Show sub-issues" />
+        {hasEpics && (
+          <div>
+            <Toggle checked={filters.showEpics !== false} onChange={(v) => onChange({ ...filters, showEpics: v })} label="Epics" />
+            <div className="mt-0.5 text-xs text-zinc-500">{filters.showEpics !== false ? 'Shown as a row above the issues, not as issues.' : 'Listed among the issues.'}</div>
+          </div>
+        )}
         <div className="space-y-1">
           <div className="text-xs font-medium text-zinc-500">Display properties</div>
           <div className="flex flex-wrap gap-1">
-            {(Object.keys(DEFAULT_DISPLAY) as (keyof DisplayProps)[]).map((k) => (
+            {(properties ?? (Object.keys(DEFAULT_DISPLAY) as (keyof DisplayProps)[])).map((k) => (
               <button key={k} onClick={() => onDisplay({ ...display, [k]: !display[k] })} className={cx('rounded-md border px-2 py-0.5 text-xs', display[k] ? 'border-brand-500 bg-brand-50 text-brand-700 dark:bg-brand-600/15 dark:text-brand-100' : 'border-zinc-200 text-zinc-500 dark:border-zinc-700')}>
                 {DISPLAY_LABELS[k]}
               </button>

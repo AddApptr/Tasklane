@@ -52,7 +52,7 @@ test('email prefs: allowlisted user gets defaults, others are gated', async () =
   const m = await call('GET', '/api/me/email-prefs', undefined, memberCookie);
   assert.equal(m.json.available, true);
   assert.equal(m.json.configured, true);
-  assert.deepEqual(m.json.prefs, { enabled: true, kinds: { assigned: true, mention: true, comment: true, state: true, updated: true } });
+  assert.deepEqual(m.json.prefs, { enabled: true, kinds: { assigned: true, mention: true, comment: true, state: true, updated: true, weekly: true } });
 
   const o = await call('GET', '/api/me/email-prefs');
   assert.equal(o.json.available, false);
@@ -113,7 +113,9 @@ test('field edits email watchers like Jira, with readable diffs and one email pe
   await settle();
   assert.equal(sent.length, 1);
   assert.match(sent[0].body.subject, /Status changed/);
-  assert.match(sent[0].body.text, /Also changed: Title: Fix bidder timeout → Fix bidder timeout \(v2\)/);
+  // The status and the other edits of the same save: one line each, the new value in bold in the HTML.
+  assert.match(sent[0].body.text, /Owner changed the status\nStatus: Backlog → Done\nTitle: Fix bidder timeout → Fix bidder timeout \(v2\)/);
+  assert.match(sent[0].body.html, /Backlog &rarr; <\/span><strong[^>]*>Done<\/strong>/);
 
   // Position-only moves (drag-reorder) stay quiet.
   sent.length = 0;

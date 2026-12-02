@@ -1,6 +1,9 @@
-import { useEffect, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Navigate, NavLink, Route, Routes, useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { DndContext, KeyboardSensor, PointerSensor, closestCenter, useSensor, useSensors, type DragEndEvent } from '@dnd-kit/core';
+import { SortableContext, arrayMove, sortableKeyboardCoordinates, useSortable, verticalListSortingStrategy } from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import {
   Archive,
   ArrowDown,
@@ -12,10 +15,12 @@ import {
   Download,
   FolderKanban,
   GitBranch,
+  GripVertical,
   KeyRound,
   Mail,
   MessageSquare,
   Plus,
+  RefreshCw,
   Shield,
   Tag,
   Trash2,
@@ -23,15 +28,16 @@ import {
   Users,
   Webhook,
 } from '../icons';
-import { api, useMe, useProject, useProjects, useUsers, useWorkspace, type IssueType, type Label, type ProjectDetail, type State, type StateCategory, type User } from '../api';
-import { Avatar, Button, COLOR_SWATCHES, ColorPicker, Empty, Field, Input, Modal, Spinner, StateIcon, Textarea, Toggle, TypeIcon, cx, inputCls, timeAgo, toast, toastError } from '../ui';
+import { api, useForgejoRepos, useMe, useProject, useProjects, useUsers, useWorkspace, type IssueType, type Label, type ProjectDetail, type State, type StateCategory, type User } from '../api';
+import { Avatar, Button, COLOR_SWATCHES, ColorPicker, Empty, Field, Input, LogoMark, Modal, Spinner, StateIcon, Textarea, Toggle, TypeIcon, cx, inputCls, timeAgo, toast, toastError } from '../ui';
 import { BackgroundPicker, BoardPreview, IconPicker, ProjectIcon } from '../components/appearance';
+import { ClaudeSeatSettings } from '../components/ClaudeSeatSettings';
 
 // ---------- Shared layout ----------
 function SettingsShell({ title, nav, children }: { title: ReactNode; nav: { to: string; label: string; icon: ReactNode }[]; children: ReactNode }) {
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-12 shrink-0 items-center border-b border-zinc-200 px-4 dark:border-zinc-800">
+      <div className="flex h-14 shrink-0 items-center border-b border-zinc-200 px-4 dark:border-zinc-800">
         <span className="font-medium">{title}</span>
       </div>
       <div className="flex min-h-0 flex-1">
@@ -50,7 +56,7 @@ function SettingsShell({ title, nav, children }: { title: ReactNode; nav: { to: 
         </aside>
         <div className="min-w-0 flex-1 overflow-auto">
           {/* Tables and lists use the full column; form fields (Field labels) stay at a readable width. */}
-          <div className="w-full max-w-4xl px-6 py-6 lg:px-8 [&_label.block]:max-w-xl">{children}</div>
+          <div className="w-full px-6 py-6 lg:px-8 [&_label.block]:max-w-xl">{children}</div>
         </div>
       </div>
     </div>
@@ -93,7 +99,12 @@ function CopyBox({ value, multiline }: { value: string; multiline?: boolean }) {
   );
 }
 
-const Select = (props: React.SelectHTMLAttributes<HTMLSelectElement>) => <select {...props} className={cx(inputCls, 'py-1', props.className)} />;
+// `inputCls` is full width. A caller's own width (`w-28`) does not reliably beat `w-full` (both are single utilities, the
+// stylesheet order decides), so a sized select drops `w-full` instead and keeps its width in a flex row.
+const Select = (props: React.SelectHTMLAttributes<HTMLSelectElement>) => {
+  const sized = /(^|\s)w-/.test(props.className ?? '');
+  return <select {...props} className={cx(sized ? inputCls.replace('w-full ', 'shrink-0 ') : inputCls, 'py-1', props.className)} />;
+};
 
 function ConfirmModal({ open, onClose, title, children, confirmLabel, onConfirm, danger = true, disabled }: { open: boolean; onClose: () => void; title: string; children: ReactNode; confirmLabel: string; onConfirm: () => void; danger?: boolean; disabled?: boolean }) {
   return (
@@ -124,6 +135,7 @@ export function SettingsPage() {
   const nav = [
     { to: '/settings/profile', label: 'Profile', icon: <UserIcon className="size-4" /> },
     { to: '/settings/notifications', label: 'Email notifications', icon: <Mail className="size-4" /> },
+    { to: '/settings/claude', label: 'Claude seat', icon: <Bot className="size-4" /> },
     { to: '/settings/projects', label: 'Projects', icon: <FolderKanban className="size-4" /> },
     ...(admin
       ? [
@@ -140,6 +152,7 @@ export function SettingsPage() {
         <Route index element={<Navigate to="profile" replace />} />
         <Route path="profile" element={<ProfileSettings />} />
         <Route path="notifications" element={<EmailNotificationSettings />} />
+        <Route path="claude" element={<ClaudeSeatSettings />} />
         <Route path="projects" element={<ProjectsSettings />} />
         <Route path="projects/new" element={<NewProject />} />
         {admin && <Route path="members" element={<MembersSettings />} />}
@@ -194,6 +207,18 @@ function EmailNotificationSettings() {
     }
   };
 
+  const sendWeekly = async () => {
+    setSending(true);
+    try {
+      const r = await api<{ result: 'sent' | 'empty'; to: string }>('/api/me/weekly-summary/send', { method: 'POST', body: {} });
+      toast(r.result === 'sent' ? `Last week's summary sent to ${r.to}` : 'Nothing to report for last week, so no email was sent');
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setSending(false);
+    }
+  };
+
   if (!data.available)
     return (
       <Section title="Email notifications">
@@ -233,6 +258,11 @@ function EmailNotificationSettings() {
                 <div className="text-sm font-medium">{k.label}</div>
                 <div className="text-xs text-zinc-500">{k.hint}</div>
               </div>
+              {k.id === 'weekly' && (
+                <Button size="sm" className="ml-auto shrink-0" onClick={sendWeekly} disabled={sending || !data.configured}>
+                  Send me last week's
+                </Button>
+              )}
               <Toggle checked={!!prefs.kinds[k.id]} onChange={(v) => save({ ...prefs, kinds: { ...prefs.kinds, [k.id]: v } })} />
             </div>
           ))}
@@ -294,9 +324,14 @@ function ProfileSettings() {
           <Field label="Name">
             <Input value={name} onChange={(e) => setName(e.target.value)} />
           </Field>
-          <Field label="Avatar color" hint={user.avatar_url ? "Your Google profile photo is shown instead; the color is the fallback." : undefined}>
-            <ColorPicker value={color} onChange={setColor} />
-          </Field>
+          {/* Not a Field: the swatch is inline, so label and swatch share one row, centred on each other. */}
+          <div>
+            <div className="flex items-center gap-3">
+              <span className="text-xs font-medium text-zinc-600 dark:text-zinc-400">Avatar color</span>
+              <ColorPicker value={color} onChange={setColor} />
+            </div>
+            {user.avatar_url && <p className="mt-2 text-xs text-zinc-500">Your Google profile photo is shown instead; the color is the fallback.</p>}
+          </div>
           <Field label="Slack member ID" hint="Optional. Tasklane links Slack users by email automatically; set this if your Slack email differs (Slack profile → ⋯ → Copy member ID).">
             <Input value={slack} onChange={(e) => setSlack(e.target.value)} placeholder="U0123ABCD" />
           </Field>
@@ -899,8 +934,83 @@ function IntegrationsSettings() {
         </div>
       </Section>
 
+      <ForgejoSection ws={ws} f={f} set={set} save={save} />
+
       <WebhooksSection />
     </>
+  );
+}
+
+function ForgejoSection({ ws, f, set, save }: { ws: any; f: Record<string, string>; set: (k: string) => (v: string) => void; save: (keys: string[]) => Promise<void> }) {
+  const fj = ws.forgejo;
+  const { data: status, refetch } = useQuery({
+    queryKey: ['forgejo-status'],
+    queryFn: () => api<any>('/api/forgejo/status'),
+    refetchInterval: (q) => (q.state.data?.sync?.running ? 2000 : false),
+  });
+  const sync = async () => {
+    try {
+      await api('/api/forgejo/sync', { body: {} });
+      toast('Sync started');
+      refetch();
+    } catch (e) {
+      toastError(e);
+    }
+  };
+  const s = status?.sync;
+  const env = (fromEnv: boolean) => (fromEnv ? 'Set by an environment variable on the server' : undefined);
+  return (
+    <Section
+      title="Forgejo"
+      description="Links branches, commits and pull requests to issues by key (CORE-977 in a branch name, commit message or PR title), moves issues when their pull request opens, merges or closes (per project: Project settings → Forgejo), and lets people create a feature branch from an issue."
+    >
+      <details className="mb-4 rounded-lg border border-zinc-200 bg-zinc-50 p-3 text-sm dark:border-zinc-800 dark:bg-zinc-900/40">
+        <summary className="cursor-pointer font-medium">Setup steps</summary>
+        <ol className="mt-2 list-decimal space-y-1 pl-5 text-zinc-600 dark:text-zinc-400">
+          <li>Create a bot user on Forgejo with <b>Write</b> access to the repositories (code, pull requests, issues; not admin) and a token with scopes <code>write:repository, write:issue, read:organization, read:user</code>.</li>
+          <li>Enter the Forgejo URL as Tasklane reaches it (e.g. <code>http://forgejo:3000</code> on the same Docker network), the token, and a random webhook secret below.</li>
+          <li>
+            Forgejo → Site administration → Integrations → <b>System webhooks</b> → Add webhook (Forgejo): target URL <code>{'<Tasklane URL as Forgejo reaches it>'}/api/webhooks/forgejo</code>, POST, <code>application/json</code>, the same secret, events <b>Create, Delete, Push, Pull request, Pull request synchronized</b>. The host must be in Forgejo's <code>[webhook] ALLOWED_HOST_LIST</code>.
+          </li>
+          <li>Press <b>Sync now</b> once to pick up existing branches, commits and pull requests. A sync also runs every 6 hours to catch missed deliveries.</li>
+        </ol>
+      </details>
+      <div className="space-y-3">
+        <Field label="Forgejo URL" hint={env(fj.urlFromEnv)}>
+          <Input value={f.forgejo_url ?? fj.url ?? ''} onChange={(e) => set('forgejo_url')(e.target.value)} placeholder="http://forgejo:3000" disabled={fj.urlFromEnv} />
+        </Field>
+        <SecretField label="Bot token" configured={fj.tokenConfigured} value={f.forgejo_token ?? ''} onChange={set('forgejo_token')} hint={env(fj.tokenFromEnv)} />
+        <SecretField label="Webhook secret" configured={fj.webhookSecretConfigured} value={f.forgejo_webhook_secret ?? ''} onChange={set('forgejo_webhook_secret')} hint={env(fj.webhookSecretFromEnv)} />
+        <div className="flex flex-wrap items-center gap-2">
+          <Button variant="primary" onClick={() => save(['forgejo_url', 'forgejo_token', 'forgejo_webhook_secret'])}>
+            <GitBranch className="size-4" /> Save Forgejo settings
+          </Button>
+          <Button onClick={sync} disabled={!status?.configured || s?.running}>
+            {s?.running ? <Spinner /> : <RefreshCw className="size-4" />} Sync now
+          </Button>
+        </div>
+        {status && (
+          <div className="rounded-lg border border-zinc-200 p-3 text-xs text-zinc-600 dark:border-zinc-800 dark:text-zinc-400">
+            <div>
+              {status.repos} repositories · {status.links} linked branches, commits and pull requests ·{' '}
+              {s?.running ? `syncing ${s.repos_done}/${s.repos_total}${s.current ? ` (${s.current})` : ''}…` : s?.last_sync ? `last sync ${timeAgo(s.last_sync)}` : 'never synced'}
+            </div>
+            {!status.webhook_secret_configured && <div className="mt-1 text-amber-600">No webhook secret: live updates from Forgejo are refused until one is set.</div>}
+            {s?.error && <div className="mt-1 text-red-600">Sync failed: {s.error}</div>}
+            {s?.errors?.length > 0 && (
+              <details className="mt-1">
+                <summary className="cursor-pointer text-red-600">{s.errors.length} repositories failed</summary>
+                <ul className="mt-1 list-disc pl-4">
+                  {s.errors.map((e: string) => (
+                    <li key={e}>{e}</li>
+                  ))}
+                </ul>
+              </details>
+            )}
+          </div>
+        )}
+      </div>
+    </Section>
   );
 }
 
@@ -1144,6 +1254,57 @@ function JobView({ job }: { job: ImportJob }) {
 }
 
 // ---------- Workspace ----------
+function WorkspaceLogoField({ logoUrl }: { logoUrl: string | null }) {
+  const qc = useQueryClient();
+  const input = useRef<HTMLInputElement>(null);
+  const [busy, setBusy] = useState(false);
+  const run = async (fn: () => Promise<unknown>, msg: string) => {
+    setBusy(true);
+    try {
+      await fn();
+      qc.invalidateQueries({ queryKey: ['workspace'] });
+      toast(msg);
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <Field label="Logo" hint="Shown at the top of the sidebar and as the browser tab icon. A square PNG, JPEG, GIF or WebP image works best (max 2 MB).">
+      <div className="flex items-center gap-3">
+        {logoUrl ? (
+          <img src={logoUrl} alt="Workspace logo" className="size-12 rounded-lg border border-zinc-200 object-contain dark:border-zinc-700" />
+        ) : (
+          <LogoMark className="size-12" />
+        )}
+        <input
+          ref={input}
+          type="file"
+          accept="image/png,image/jpeg,image/gif,image/webp"
+          className="hidden"
+          onChange={(e) => {
+            const file = e.target.files?.[0];
+            e.target.value = '';
+            if (!file) return;
+            const form = new FormData();
+            form.append('file', file);
+            run(() => api('/api/workspace/logo', { form }), 'Logo updated');
+          }}
+        />
+        <Button disabled={busy} onClick={() => input.current?.click()}>
+          {logoUrl ? 'Replace image' : 'Upload image'}
+        </Button>
+        {logoUrl && (
+          <Button disabled={busy} onClick={() => run(() => api('/api/workspace/logo', { method: 'DELETE' }), 'Logo removed')}>
+            Remove
+          </Button>
+        )}
+      </div>
+    </Field>
+  );
+}
+
 function WorkspaceSettings() {
   const { data: ws } = useWorkspace();
   const qc = useQueryClient();
@@ -1157,6 +1318,7 @@ function WorkspaceSettings() {
         <Field label="Workspace name">
           <Input value={name} onChange={(e) => setName(e.target.value)} />
         </Field>
+        <WorkspaceLogoField logoUrl={ws?.logoUrl ?? null} />
         <Button
           variant="primary"
           disabled={!name.trim()}
@@ -1201,6 +1363,7 @@ export function ProjectSettingsPage() {
     { to: `${base}/labels`, label: 'Labels', icon: <Tag className="size-4" /> },
     { to: `${base}/slack`, label: 'Slack', icon: <MessageSquare className="size-4" /> },
     { to: `${base}/claude`, label: 'Claude', icon: <Bot className="size-4" /> },
+    { to: `${base}/forgejo`, label: 'Forgejo', icon: <GitBranch className="size-4" /> },
   ];
   return (
     <SettingsShell
@@ -1220,6 +1383,7 @@ export function ProjectSettingsPage() {
         <Route path="labels" element={<ProjectLabels project={project} />} />
         <Route path="slack" element={<ProjectSlack project={project} />} />
         <Route path="claude" element={<ProjectClaude project={project} />} />
+        <Route path="forgejo" element={<ProjectForgejo project={project} />} />
       </Routes>
     </SettingsShell>
   );
@@ -1516,8 +1680,8 @@ function ProjectMembers({ project }: { project: ProjectDetail }) {
           <div key={m.id} className="flex items-center gap-3 px-3 py-2 text-sm">
             <Avatar user={{ name: m.name, color: m.color, avatar_url: m.avatar_url, is_bot: 0 }} size={24} />
             <div className="min-w-0 flex-1">
-              <div className="font-medium">{m.name}</div>
-              <div className="text-xs text-zinc-500">
+              <div className="truncate font-medium">{m.name}</div>
+              <div className="truncate text-xs text-zinc-500">
                 {m.email} · workspace {m.org_role}
               </div>
             </div>
@@ -1551,8 +1715,10 @@ function ProjectStates({ project }: { project: ProjectDetail }) {
   const [moveTo, setMoveTo] = useState('');
   const sorted = [...project.states].sort((a, b) => a.position - b.position);
   const move = (s: State, dir: -1 | 1) => {
-    const i = sorted.findIndex((x) => x.id === s.id);
-    const other = sorted[i + dir];
+    // Move within the state's own category: that is the list the arrows sit in, and categories are ordered first everywhere.
+    const peers = sorted.filter((x) => x.category === s.category);
+    const i = peers.findIndex((x) => x.id === s.id);
+    const other = peers[i + dir];
     if (!other) return;
     sub.update(s.id, { position: other.position });
     sub.update(other.id, { position: s.position });
@@ -1615,7 +1781,7 @@ function StateRow({ s, onMove, onUpdate, onDelete }: { s: State; onMove: (d: -1 
   useEffect(() => setName(s.name), [s.name]);
   return (
     <div className="flex items-center gap-2 px-3 py-1.5">
-      <StateIcon category={s.category} color={s.color} />
+      <StateIcon category={s.category} color={s.color} className="size-6 shrink-0" />
       <ColorPicker value={s.color} onChange={(color) => onUpdate({ color })} />
       <input value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name.trim() && name !== s.name && onUpdate({ name: name.trim() })} className="flex-1 bg-transparent text-sm outline-none" />
       <Select className="w-32 text-xs" value={s.category} onChange={(e) => onUpdate({ category: e.target.value })}>
@@ -1638,15 +1804,39 @@ function StateRow({ s, onMove, onUpdate, onDelete }: { s: State; onMove: (d: -1 
   );
 }
 
-const TYPE_ICONS = ['task', 'bug', 'story', 'epic', 'subtask'];
+const TYPE_ICONS = ['task', 'bug', 'story', 'epic', 'subtask', 'research', 'maintenance'];
 
 function ProjectTypes({ project }: { project: ProjectDetail }) {
   const sub = useSub(project, 'types');
+  const qc = useQueryClient();
   const [del, setDel] = useState<IssueType | null>(null);
+  const sorted = [...project.types].sort((a, b) => a.position - b.position);
+  // Local order while a reorder is being saved, so the row does not jump back until the refetch lands.
+  const [order, setOrder] = useState<string[] | null>(null);
+  useEffect(() => setOrder(null), [project.types]);
+  const byId = new Map(sorted.map((t) => [t.id, t]));
+  const ordered = order && order.length === sorted.length && order.every((id) => byId.has(id)) ? order.map((id) => byId.get(id)!) : sorted;
+  const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 5 } }), useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }));
+  const onDragEnd = async (e: DragEndEvent) => {
+    if (!e.over || e.active.id === e.over.id) return;
+    const from = ordered.findIndex((t) => t.id === e.active.id);
+    const to = ordered.findIndex((t) => t.id === e.over!.id);
+    if (from < 0 || to < 0) return;
+    const next = arrayMove(ordered, from, to);
+    setOrder(next.map((t) => t.id));
+    try {
+      // Renumber 1..n; only rows whose position actually changes are written.
+      await Promise.all(next.map((t, i) => (t.position === i + 1 ? null : api(`/api/projects/${project.key}/types/${t.id}`, { method: 'PATCH', body: { position: i + 1 } }))));
+    } catch (err) {
+      toastError(err);
+      setOrder(null);
+    }
+    qc.invalidateQueries({ queryKey: ['project', project.key] });
+  };
   return (
     <Section
       title="Issue types"
-      description="Mirror your Jira types (Task, Bug, Story, Epic, Research, Maintenance…). Epics group issues as parents; sub-task types are used for AI breakdowns."
+      description="Mirror your Jira types (Task, Bug, Story, Epic, Research, Maintenance…). Epics group issues as parents; sub-task types are used for AI breakdowns. Drag a row by its handle to reorder."
       actions={
         <Button size="sm" onClick={() => sub.create({ name: 'New type', color: '#64748b', icon: 'task' })}>
           <Plus className="size-3.5" /> Add type
@@ -1654,11 +1844,13 @@ function ProjectTypes({ project }: { project: ProjectDetail }) {
       }
     >
       <div className="divide-y divide-zinc-100 rounded-lg border border-zinc-200 dark:divide-zinc-800 dark:border-zinc-800">
-        {[...project.types]
-          .sort((a, b) => a.position - b.position)
-          .map((t) => (
-            <TypeRow key={t.id} t={t} onUpdate={(b) => sub.update(t.id, b)} onDelete={() => setDel(t)} />
-          ))}
+        <DndContext sensors={sensors} collisionDetection={closestCenter} onDragEnd={onDragEnd}>
+          <SortableContext items={ordered.map((t) => t.id)} strategy={verticalListSortingStrategy}>
+            {ordered.map((t) => (
+              <TypeRow key={t.id} t={t} onUpdate={(b) => sub.update(t.id, b)} onDelete={() => setDel(t)} />
+            ))}
+          </SortableContext>
+        </DndContext>
       </div>
       <ConfirmModal open={!!del} onClose={() => setDel(null)} title={`Delete “${del?.name}”`} confirmLabel="Delete type" onConfirm={async () => { if (del) await sub.remove(del.id); setDel(null); }}>
         Issues of this type keep existing without a type.
@@ -1670,22 +1862,30 @@ function ProjectTypes({ project }: { project: ProjectDetail }) {
 function TypeRow({ t, onUpdate, onDelete }: { t: IssueType; onUpdate: (b: any) => void; onDelete: () => void }) {
   const [name, setName] = useState(t.name);
   useEffect(() => setName(t.name), [t.name]);
+  const { attributes, listeners, setNodeRef, setActivatorNodeRef, transform, transition, isDragging } = useSortable({ id: t.id });
   return (
-    <div className="flex items-center gap-2 px-3 py-1.5 text-sm">
-      <TypeIcon type={t} />
+    <div
+      ref={setNodeRef}
+      style={{ transform: CSS.Translate.toString(transform), transition }}
+      className={cx('flex items-center gap-2 bg-white px-3 py-1.5 text-sm dark:bg-zinc-950', isDragging && 'relative z-10 shadow-md')}
+    >
+      <button ref={setActivatorNodeRef} {...attributes} {...listeners} className="-ml-1 shrink-0 cursor-grab touch-none rounded p-0.5 text-zinc-400 hover:bg-zinc-100 active:cursor-grabbing dark:hover:bg-zinc-800" title="Drag to reorder" aria-label={`Reorder ${t.name}`}>
+        <GripVertical className="size-4" />
+      </button>
+      <TypeIcon type={t} className="size-6 shrink-0" />
       <ColorPicker value={t.color} onChange={(color) => onUpdate({ color })} />
       <input value={name} onChange={(e) => setName(e.target.value)} onBlur={() => name.trim() && name !== t.name && onUpdate({ name: name.trim() })} className="flex-1 bg-transparent outline-none" />
-      <Select className="w-28 text-xs" value={t.icon} onChange={(e) => onUpdate({ icon: e.target.value })}>
+      <Select className="max-w-32 shrink-0 text-xs" value={t.icon} onChange={(e) => onUpdate({ icon: e.target.value })}>
         {TYPE_ICONS.map((i) => (
           <option key={i} value={i}>
             {i}
           </option>
         ))}
       </Select>
-      <label className="flex items-center gap-1 text-xs text-zinc-500">
+      <label className="flex shrink-0 items-center gap-1 whitespace-nowrap text-xs text-zinc-500">
         <input type="checkbox" checked={!!t.is_epic} onChange={(e) => onUpdate({ is_epic: e.target.checked })} /> Epic
       </label>
-      <label className="flex items-center gap-1 text-xs text-zinc-500">
+      <label className="flex shrink-0 items-center gap-1 whitespace-nowrap text-xs text-zinc-500">
         <input type="checkbox" checked={!!t.is_subtask} onChange={(e) => onUpdate({ is_subtask: e.target.checked })} /> Sub-task
       </label>
       <button onClick={onDelete} className="rounded p-1 text-zinc-400 hover:bg-zinc-100 hover:text-red-600 dark:hover:bg-zinc-800">
@@ -1862,6 +2062,76 @@ function ProjectClaude({ project }: { project: ProjectDetail }) {
           }
         >
           <Bot className="size-4" /> Save
+        </Button>
+      </div>
+    </Section>
+  );
+}
+
+function ProjectForgejo({ project }: { project: ProjectDetail }) {
+  const patch = useProjectPatch(project);
+  const { data: ws } = useWorkspace();
+  const { data: repos = [] } = useForgejoRepos(!!ws?.forgejo?.tokenConfigured);
+  const [f, setF] = useState({
+    dev_repo: project.dev_repo ?? '',
+    dev_sync_states: !!project.dev_sync_states,
+    dev_claude_review: !!project.dev_claude_review,
+    dev_state_pr_opened_id: project.dev_state_pr_opened_id ?? '',
+    dev_state_pr_merged_id: project.dev_state_pr_merged_id ?? '',
+    dev_state_pr_closed_id: project.dev_state_pr_closed_id ?? '',
+  });
+  const stateSelect = (k: 'dev_state_pr_opened_id' | 'dev_state_pr_merged_id' | 'dev_state_pr_closed_id') => (
+    <Select value={f[k]} onChange={(e) => setF({ ...f, [k]: e.target.value })} disabled={!f.dev_sync_states}>
+      <option value="">Don't move</option>
+      {project.states.map((s) => (
+        <option key={s.id} value={s.id}>
+          {s.name}
+        </option>
+      ))}
+    </Select>
+  );
+  return (
+    <Section
+      title="Forgejo"
+      description={`Branches, commits and pull requests that mention a ${project.key} key (e.g. ${project.key}-12 in a branch name, commit message or PR title) are linked to that issue automatically.`}
+    >
+      {!ws?.forgejo?.tokenConfigured && <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm dark:border-amber-500/40 dark:bg-amber-500/10">Forgejo is not connected yet — a workspace admin can set it up in Settings → Integrations.</div>}
+      <div className="space-y-4">
+        <Field label="Default repository" hint="Suggested by Create branch on this project's issues. People can still pick another repository.">
+          <Select value={f.dev_repo} onChange={(e) => setF({ ...f, dev_repo: e.target.value })}>
+            <option value="">None</option>
+            {f.dev_repo && !repos.some((r) => r.full_name === f.dev_repo) && <option value={f.dev_repo}>{f.dev_repo}</option>}
+            {repos.map((r) => (
+              <option key={r.full_name} value={r.full_name}>
+                {r.full_name}
+              </option>
+            ))}
+          </Select>
+        </Field>
+        <Toggle checked={f.dev_claude_review} onChange={(v) => setF({ ...f, dev_claude_review: v })} label="Review new pull requests with Claude (on the author's Claude seat)" />
+        <Toggle checked={f.dev_sync_states} onChange={(v) => setF({ ...f, dev_sync_states: v })} label="Move issues when their pull requests change" />
+        <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+          <Field label="Pull request opened">{stateSelect('dev_state_pr_opened_id')}</Field>
+          <Field label="Pull request merged">{stateSelect('dev_state_pr_merged_id')}</Field>
+          <Field label="Closed without merging" hint="Only from the “opened” state">{stateSelect('dev_state_pr_closed_id')}</Field>
+        </div>
+        <p className="text-xs text-zinc-500">
+          Issues that are done or cancelled are never moved, and an issue with another pull request still open stays where it is when one merges. Changes appear in the activity log as made by “Forgejo”.
+        </p>
+        <Button
+          variant="primary"
+          onClick={() =>
+            patch({
+              dev_repo: f.dev_repo || null,
+              dev_sync_states: f.dev_sync_states,
+              dev_claude_review: f.dev_claude_review,
+              dev_state_pr_opened_id: f.dev_state_pr_opened_id || null,
+              dev_state_pr_merged_id: f.dev_state_pr_merged_id || null,
+              dev_state_pr_closed_id: f.dev_state_pr_closed_id || null,
+            })
+          }
+        >
+          <GitBranch className="size-4" /> Save
         </Button>
       </div>
     </Section>

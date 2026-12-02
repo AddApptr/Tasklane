@@ -9,6 +9,8 @@ export interface JiraImportOptions {
   apiToken: string;
   projectKeys: string[];
   includeDone?: boolean;
+  /** Also refresh issues imported earlier whose Jira copy changed since (Jira wins). */
+  updateExisting?: boolean;
   createdBy: User;
 }
 
@@ -198,7 +200,7 @@ async function importProject(jira: ReturnType<typeof jiraClient>, key: string, c
       run(`INSERT OR IGNORE INTO project_members (project_id, user_id, role, created_at) VALUES (?, ?, 'admin', ?)`, [projectId, ctx.createdBy.id, now()]);
       ctx.log(`${key}: created project "${jp.name}"`);
     } else {
-      ctx.log(`${key}: project exists, importing new issues only`);
+      ctx.log(`${key}: project exists, importing new issues${ctx.updateExisting ? ' and updating changed ones' : ' only'}`);
     }
     const existingStates = all<{ name: string }>('SELECT name FROM states WHERE project_id = ?', [projectId]).map((s) => s.name.toLowerCase());
     let pos = all('SELECT 1 FROM states WHERE project_id = ?', [projectId]).length;
@@ -285,12 +287,26 @@ async function importProject(jira: ReturnType<typeof jiraClient>, key: string, c
     all<{ id: string; external_key: string }>('SELECT id, external_key FROM issues WHERE project_id = ? AND external_key IS NOT NULL', [projectId]).map((r) => [r.external_key, r.id]),
   );
   const created: { issueId: string; raw: any }[] = [];
+  const updated: { issueId: string; raw: any }[] = [];
+  let skippedLocal = 0;
   let failures = 0;
   let n = 0;
   for (const raw of issues) {
     n++;
     if (n % 25 === 0) ctx.progress(`${key}: ${n}/${issues.length} issues`);
-    if (jiraKeyToId.has(raw.key)) continue;
+    const existingId = jiraKeyToId.get(raw.key);
+    if (existingId) {
+      if (!ctx.updateExisting) continue;
+      try {
+        const res = updateFromJira(existingId, raw, ctx, { stateByName, typeByName, fallbackState, labelId, cycleId });
+        if (res === 'updated') updated.push({ issueId: existingId, raw });
+        else if (res === 'local-newer') skippedLocal++;
+      } catch (e: any) {
+        failures++;
+        ctx.log(`${raw.key}: update skipped (${e?.message ?? e})`);
+      }
+      continue;
+    }
     try {
       const f = raw.fields ?? {};
       const state = stateByName.get(String(f.status?.name ?? '').toLowerCase()) ?? fallbackState;
@@ -344,14 +360,16 @@ async function importProject(jira: ReturnType<typeof jiraClient>, key: string, c
   run('UPDATE projects SET issue_seq = (SELECT COALESCE(MAX(number), 0) FROM issues WHERE project_id = ?) WHERE id = ?', [projectId, projectId]);
 
   // ---- Pass 2: hierarchy, links, comments ----
+  const toLink = [...created, ...updated];
   n = 0;
-  for (const { issueId, raw } of created) {
+  for (const { issueId, raw } of toLink) {
     n++;
-    if (n % 25 === 0) ctx.progress(`${key}: linking & comments ${n}/${created.length}`);
+    if (n % 25 === 0) ctx.progress(`${key}: linking & comments ${n}/${toLink.length}`);
     try {
       const f = raw.fields ?? {};
       const parentId = f.parent?.key ? jiraKeyToId.get(f.parent.key) : undefined;
       if (parentId && parentId !== issueId) run('UPDATE issues SET parent_id = ? WHERE id = ?', [parentId, issueId]);
+      else if (!f.parent && updated.some((u) => u.issueId === issueId)) run('UPDATE issues SET parent_id = NULL WHERE id = ?', [issueId]);
 
       for (const link of f.issuelinks ?? []) {
         const other = link.outwardIssue ?? link.inwardIssue;
@@ -378,6 +396,12 @@ async function importProject(jira: ReturnType<typeof jiraClient>, key: string, c
         for (const c of comments) {
           const body = adfToMarkdown(c.body);
           if (!body) continue;
+          // Re-syncs: a Jira comment is identified by its creation time; refresh edited ones instead of duplicating.
+          const prev = get<{ id: string; body: string }>(`SELECT id, body FROM comments WHERE issue_id = ? AND source = 'jira' AND created_at = ?`, [issueId, iso(c.created)]);
+          if (prev) {
+            if (prev.body !== body) run('UPDATE comments SET body = ?, updated_at = ? WHERE id = ?', [body, iso(c.updated) ?? now(), prev.id]);
+            continue;
+          }
           insert('comments', { id: id(), issue_id: issueId, author_id: ctx.users.resolve(c.author), body, source: 'jira', created_at: iso(c.created) ?? now(), updated_at: iso(c.updated) ?? iso(c.created) ?? now() });
         }
       });
@@ -385,7 +409,61 @@ async function importProject(jira: ReturnType<typeof jiraClient>, key: string, c
       ctx.log(`${raw.key}: links/comments partially imported (${e?.message ?? e})`);
     }
   }
-  ctx.progress(`${key}: ${created.length} issues imported`);
+  ctx.progress(`${key}: ${created.length} issues imported${ctx.updateExisting ? `, ${updated.length} updated` : ''}`);
   ctx.log(`${key}: imported ${created.length} issues, ${labelByName.size} labels, ${cycleByJiraId.size} sprints`);
+  if (ctx.updateExisting) ctx.log(`${key}: updated ${updated.length} changed issues${updated.length ? ` (${updated.map((u) => u.raw.key).join(', ')})` : ''}${skippedLocal ? `; left ${skippedLocal} alone because they were edited in Tasklane after their last Jira change` : ''}`);
   return failures;
+}
+
+/**
+ * Refresh an already-imported issue from its Jira copy when Jira changed it after Tasklane last did.
+ * Imported issues carry Jira's `updated` as `updated_at`, and Tasklane edits stamp the wall clock,
+ * so a local `updated_at` newer than Jira's means someone edited it here: leave it alone.
+ */
+function updateFromJira(
+  issueId: string,
+  raw: any,
+  ctx: Ctx,
+  m: {
+    stateByName: Map<string, { id: string; category: string }>;
+    typeByName: Map<string, string>;
+    fallbackState: { id: string; category: string };
+    labelId: (name: string) => string;
+    cycleId: (s: any) => string;
+  },
+): 'updated' | 'unchanged' | 'local-newer' {
+  const f = raw.fields ?? {};
+  const jiraUpdated = iso(f.updated);
+  const local = get<{ updated_at: string; completed_at: string | null }>('SELECT updated_at, completed_at FROM issues WHERE id = ?', [issueId])!;
+  if (!jiraUpdated || jiraUpdated === local.updated_at) return 'unchanged';
+  if (jiraUpdated < local.updated_at) return 'local-newer';
+
+  const state = m.stateByName.get(String(f.status?.name ?? '').toLowerCase()) ?? m.fallbackState;
+  const done = ['completed', 'cancelled'].includes(state.category);
+  const points = ctx.pointFields.map((pf) => f[pf]).find((v) => typeof v === 'number');
+  const sprints: any[] = ctx.sprintField && Array.isArray(f[ctx.sprintField]) ? f[ctx.sprintField] : [];
+  const lastSprint = sprints.length ? sprints[sprints.length - 1] : null;
+  const assignee = ctx.users.resolve(f.assignee);
+  const reporter = ctx.users.resolve(f.reporter);
+  const labels = [...new Set([...(f.labels ?? []), ...(f.components ?? []).map((c: any) => c.name)].filter(Boolean).map(m.labelId))];
+  tx(() => {
+    update('issues', issueId, {
+      title: String(f.summary ?? raw.key).slice(0, 500),
+      description: adfToMarkdown(f.description),
+      type_id: m.typeByName.get(String(f.issuetype?.name ?? '').toLowerCase()) ?? null,
+      state_id: state.id,
+      priority: mapPriority(f.priority?.name),
+      estimate: points ?? null,
+      due_date: dateOnly(f.duedate),
+      cycle_id: lastSprint ? m.cycleId(lastSprint) : null,
+      reporter_id: reporter,
+      updated_at: jiraUpdated,
+      completed_at: done ? (local.completed_at ?? iso(f.resolutiondate) ?? jiraUpdated) : null,
+    });
+    run('DELETE FROM issue_assignees WHERE issue_id = ?', [issueId]);
+    if (assignee) run('INSERT INTO issue_assignees (issue_id, user_id) VALUES (?, ?)', [issueId, assignee]);
+    run('DELETE FROM issue_labels WHERE issue_id = ?', [issueId]);
+    for (const l of labels) run('INSERT INTO issue_labels (issue_id, label_id) VALUES (?, ?)', [issueId, l]);
+  });
+  return 'updated';
 }

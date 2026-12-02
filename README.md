@@ -56,6 +56,7 @@
 | Slack | Channel notifications, assignment DMs, `/tasklane` slash command (create with AI drafting, show, mine, search, move, assign, comment, run Claude), buttons, link unfurls, `@Tasklane` mentions |
 | Claude | **AI assist**: draft from rough notes, refine description, break into sub-issues, estimate from team history, summarise a thread. **Execution**: Claude implements the issue in an isolated git worktree, runs the tests, commits, pushes a branch, opens a **GitHub or Bitbucket PR**, comments back with a summary, cost and live log, and moves the issue. Trigger it from the issue, a label, Slack, or the MCP tools |
 | Integrations | **Jira Cloud importer** (projects, statuses, types, epics, sprints, story points, labels/components, links, comments, users), **MCP server** for Claude Code / Claude Desktop, signed outgoing **webhooks**, REST API |
+| Forgejo | Links **branches, commits and pull requests** to issues by key, moves issues as PRs open, merge and close, creates feature branches from an issue, and runs a **Claude review** on each pull request using the author's own Claude seat. See [docs/forgejo.md](docs/forgejo.md) |
 | UX | ⌘K command palette, keyboard shortcuts (`C` new issue, `G` then `B/L/C/I/M/P`), live updates over SSE, dark mode, issue peek panel |
 
 ## Quick start (Docker Compose)

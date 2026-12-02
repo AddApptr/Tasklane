@@ -1,6 +1,6 @@
 import type { ReactNode } from 'react';
-import { CalendarDays, Hash, Layers3, RefreshCcw, Tag, Users } from 'lucide-react';
-import { api, useModules, useProject, useUsers, type Issue, type IssueFilters, type ProjectDetail } from '../api';
+import { CalendarDays, Hash, Zap, RefreshCcw, Tag, Users } from 'lucide-react';
+import { api, useEpics, useProject, useUsers, type Issue, type IssueFilters, type ProjectDetail } from '../api';
 import {
   Avatar,
   AvatarStack,
@@ -15,6 +15,7 @@ import {
   TypeIcon,
   COLOR_SWATCHES,
   cx,
+  epicColor,
   estimateLabel,
   fmtDate,
   toastError,
@@ -86,7 +87,7 @@ export function AssigneePicker({ value, onChange, variant = 'chip', disabled, pr
   const members = new Set(project?.members.map((m) => m.id) ?? []);
   const selected = value.map((id) => users.find((u) => u.id === id));
   const candidates = users
-    .filter((u) => (u.active || value.includes(u.id)) && (u.role !== 'guest' || members.has(u.id)))
+    .filter((u) => (value.includes(u.id) || (u.active && !u.is_bot && (u.role !== 'guest' || members.has(u.id)))))
     .sort((a, b) => Number(members.has(b.id)) - Number(members.has(a.id)) || a.name.localeCompare(b.name));
   return (
     <Popover trigger={({ toggle }) => (
@@ -101,17 +102,36 @@ export function AssigneePicker({ value, onChange, variant = 'chip', disabled, pr
   );
 }
 
-export function LabelPicker({ project, value, onChange, variant = 'chip', disabled }: { project: ProjectDetail; value: string[]; onChange: (ids: string[]) => void; variant?: Variant; disabled?: boolean }) {
+export function LabelPicker({ project, value, onChange, variant = 'chip', disabled, compact }: { project: ProjectDetail; value: string[]; onChange: (ids: string[]) => void; variant?: Variant; disabled?: boolean; /** Show at most this many plain chips plus a "+N" count as the trigger (list rows). */ compact?: number }) {
   const qc = useQueryClient();
   const labels = value.map((id) => project.labels.find((l) => l.id === id)).filter(Boolean) as ProjectDetail['labels'];
+  const remove = (id: string) => onChange(value.filter((v) => v !== id));
   return (
+    // A div rather than a <button>: each chip carries its own remove button, and buttons must not nest.
     <Popover trigger={({ toggle }) => (
-      <button disabled={disabled} onClick={toggle} className={cx(triggerCls(variant), 'flex-wrap')}>
-        {labels.length ? (
+      <div
+        role="button"
+        tabIndex={disabled ? -1 : 0}
+        aria-disabled={disabled}
+        onClick={disabled ? undefined : toggle}
+        onKeyDown={(e) => {
+          if (disabled || (e.key !== 'Enter' && e.key !== ' ')) return;
+          e.preventDefault();
+          toggle();
+        }}
+        title={compact !== undefined ? labels.map((l) => l.name).join(', ') : undefined}
+        className={compact !== undefined ? cx('inline-flex items-center gap-1 rounded-full', disabled ? 'pointer-events-none' : 'cursor-pointer hover:opacity-80') : cx(triggerCls(variant), 'flex-wrap', disabled ? 'pointer-events-none' : 'cursor-pointer')}
+      >
+        {compact !== undefined && labels.length ? (
+          <>
+            {labels.slice(0, compact).map((l) => <LabelChip key={l.id} label={l} />)}
+            {labels.length > compact && <span className="shrink-0 text-xs text-zinc-500">+{labels.length - compact}</span>}
+          </>
+        ) : labels.length ? (
           variant === 'icon' ? (
             <span className="flex items-center gap-1 text-xs"><Tag className="size-3.5" />{labels.length}</span>
           ) : (
-            labels.map((l) => <LabelChip key={l.id} label={l} />)
+            labels.map((l) => <LabelChip key={l.id} label={l} onRemove={disabled ? undefined : () => remove(l.id)} />)
           )
         ) : (
           <>
@@ -119,7 +139,7 @@ export function LabelPicker({ project, value, onChange, variant = 'chip', disabl
             {variant !== 'icon' && <span className="text-zinc-500">Labels</span>}
           </>
         )}
-      </button>
+      </div>
     )}>
       <SelectMenu
         multi
@@ -146,14 +166,14 @@ export function EstimatePicker({ project, value, onChange, variant = 'chip', dis
   const scale = ESTIMATE_SCALES[project.estimate_scale] ?? ESTIMATE_SCALES.fibonacci;
   return (
     <Popover width={180} trigger={({ toggle }) => (
-      <button disabled={disabled} onClick={toggle} className={triggerCls(variant)} title="Estimate">
+      <button disabled={disabled} onClick={toggle} className={triggerCls(variant)} title="Story points">
         <Hash className="size-3.5 text-zinc-400" />
-        <span className={cx(value == null && 'text-zinc-500')}>{value == null ? (variant === 'icon' ? '' : 'Estimate') : estimateLabel(project.estimate_scale, value)}</span>
+        <span className={cx(value == null && 'text-zinc-500')}>{value == null ? (variant === 'icon' ? '' : 'Story points') : estimateLabel(project.estimate_scale, value)}</span>
       </button>
     )}>
       {(close) => (
         <SelectMenu
-          options={[{ value: 'none', label: 'No estimate' }, ...scale.map((s) => ({ value: String(s.value), label: s.label }))]}
+          options={[{ value: 'none', label: 'No story points' }, ...scale.map((s) => ({ value: String(s.value), label: s.label }))]}
           value={value == null ? 'none' : String(value)}
           onChange={(v: string) => {
             onChange(v === 'none' ? null : Number(v));
@@ -191,16 +211,24 @@ export function TypePicker({ project, value, onChange, variant = 'chip', disable
 export function CyclePicker({ project, value, onChange, variant = 'chip', disabled }: { project: ProjectDetail; value: string | null; onChange: (id: string | null) => void; variant?: Variant; disabled?: boolean }) {
   const c = project.cycles.find((x) => x.id === value);
   const open = project.cycles.filter((x) => x.status !== 'completed' || x.id === value);
+  // Completed sprints come up only when searched for (newest first), so a done issue can still be filed under one.
+  const completed = project.cycles.filter((x) => x.status === 'completed' && x.id !== value).sort((a, b) => (b.end_date ?? b.completed_at ?? '').localeCompare(a.end_date ?? a.completed_at ?? ''));
   return (
     <Popover trigger={({ toggle }) => (
-      <button disabled={disabled} onClick={toggle} className={triggerCls(variant)}>
+      <button disabled={disabled} onClick={toggle} className={triggerCls(variant)} title={c ? `Sprint ${c.name}` : 'Sprint'}>
         <RefreshCcw className="size-3.5 text-zinc-400" />
-        {variant !== 'icon' && <span className={cx('truncate', !c && 'text-zinc-500')}>{c?.name ?? 'Sprint'}</span>}
+        {/* The icon variant (list rows) shows the sprint's name once there is one: a bare icon is the "no sprint" placeholder. */}
+        {(variant !== 'icon' || c) && <span className={cx('truncate', variant === 'icon' && 'max-w-28', !c && 'text-zinc-500')}>{c?.name ?? 'Sprint'}</span>}
       </button>
     )}>
       {(close) => (
         <SelectMenu
-          options={[{ value: 'none', label: 'No sprint' }, ...open.map((x) => ({ value: x.id, label: x.name, hint: x.status === 'active' ? 'active' : undefined }))]}
+          options={[
+            { value: 'none', label: 'No sprint' },
+            ...open.map((x) => ({ value: x.id, label: x.name, hint: x.status === 'active' ? 'active' : x.status === 'completed' ? 'completed' : undefined })),
+            ...completed.map((x) => ({ value: x.id, label: x.name, hint: 'completed', searchOnly: true })),
+          ]}
+          placeholder="Search… (also completed sprints)"
           value={value ?? 'none'}
           onChange={(v: string) => {
             onChange(v === 'none' ? null : v);
@@ -212,17 +240,35 @@ export function CyclePicker({ project, value, onChange, variant = 'chip', disabl
   );
 }
 
-export function ModulePicker({ project, value, onChange, variant = 'chip', disabled }: { project: ProjectDetail; value: string[]; onChange: (ids: string[]) => void; variant?: Variant; disabled?: boolean }) {
-  const { data: modules = [] } = useModules(project.key);
-  const names = value.map((id) => modules.find((m) => m.id === id)?.name).filter(Boolean);
+/**
+ * Parent epic: an open issue of one of the project's epic types (that is how Jira-imported epics live).
+ * `value` is the parent issue id.
+ */
+export function EpicPicker({ project, value, onChange, variant = 'chip', disabled, current: known, via }: { project: ProjectDetail; /** `undefined`: nothing is current (a bulk edit), so no entry is ticked. */ value: string | null | undefined; onChange: (id: string | null) => void; variant?: Variant; disabled?: boolean; /** The current epic as the issue knows it, for an epic of another project (not among this project's epics). */ current?: { id: string; key: string; title: string; color?: string | null }; /** The epic is inherited through this parent (its key): shown dimmed with a dashed edge. */ via?: string }) {
+  const { data: epics = [] } = useEpics(project.key);
+  const current = epics.find((e) => e.id === value) ?? (known && known.id === value ? known : undefined);
+  // Every epic can be picked, finished ones too; those sort below the open ones and say so.
+  const closed = (e: { state_category: string }) => (e.state_category === 'completed' ? 'done' : e.state_category === 'cancelled' ? 'cancelled' : '');
+  const options = [...epics].sort((a, b) => Number(!!closed(a)) - Number(!!closed(b)) || b.number - a.number);
   return (
-    <Popover trigger={({ toggle }) => (
-      <button disabled={disabled} onClick={toggle} className={triggerCls(variant)}>
-        <Layers3 className="size-3.5 text-zinc-400" />
-        {variant !== 'icon' && <span className={cx('truncate', !names.length && 'text-zinc-500')}>{names.length ? names.join(', ') : 'Epics'}</span>}
+    <Popover width={320} trigger={({ toggle }) => (
+      // With an epic, the chip looks like EpicChip (sprint rows, board cards): tinted in the epic's colour, filled bolt.
+      <button disabled={disabled} onClick={toggle} className={cx(triggerCls(variant), current && variant === 'chip' && 'border-transparent dark:border-transparent', current && via && 'border-dashed opacity-70 dark:border-dashed')} title={current ? `Epic: ${current.key} ${current.title}${via ? ` (via ${via})` : ''}` : 'Epic'} style={current && variant !== 'icon' ? (via ? { background: `${epicColor(current)}14`, borderColor: `${epicColor(current)}80` } : { background: `${epicColor(current)}26`, boxShadow: `inset 0 0 0 1px ${epicColor(current)}40` }) : undefined}>
+        <Zap className={cx('size-3.5 shrink-0', !current && 'text-zinc-400')} style={current ? { color: epicColor(current) } : undefined} fill={current ? epicColor(current) : 'none'} />
+        {variant !== 'icon' && <span className={cx('max-w-48 truncate', !current && 'text-zinc-500')}>{current ? current.title : 'Epic'}</span>}
       </button>
     )}>
-      <SelectMenu multi options={modules.map((m) => ({ value: m.id, label: m.name }))} value={value} onChange={onChange} placeholder="Epics…" />
+      {(close) => (
+        <SelectMenu
+          options={[{ value: 'none', label: 'No epic' }, ...options.map((e) => ({ value: e.id, label: e.title, hint: closed(e) ? `${e.key} · ${closed(e)}` : e.key }))]}
+          value={value === undefined ? null : (value ?? 'none')}
+          onChange={(v: string) => {
+            onChange(v === 'none' ? null : v);
+            close();
+          }}
+          placeholder="Epic…"
+        />
+      )}
     </Popover>
   );
 }

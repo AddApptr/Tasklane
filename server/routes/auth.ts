@@ -16,6 +16,7 @@ import {
 } from '../auth.ts';
 import { config } from '../config.ts';
 import { google, passwordLoginEnabled } from './google.ts';
+import { sendWeeklySummary } from '../services/weeklySummary.ts';
 import { EMAIL_KINDS, emailAllowed, mailer, parsePrefs, savePrefs, sendTestEmail } from '../services/email.ts';
 
 const COLORS = ['#6366f1', '#ec4899', '#14b8a6', '#f59e0b', '#8b5cf6', '#ef4444', '#0ea5e9', '#22c55e', '#f97316'];
@@ -102,6 +103,16 @@ export default async function authRoutes(app: FastifyInstance) {
       throw new HttpError(502, e.message);
     }
     return { ok: true, to: me.email };
+  });
+  // Last week's summary for the caller, right now: to see what the Monday email looks like.
+  app.post('/api/me/weekly-summary/send', async (req) => {
+    const me = requireUser(req);
+    if (!emailAllowed(me.email)) throw new HttpError(403, 'Email notifications are not enabled for your account yet');
+    try {
+      return { result: await sendWeeklySummary(me.id), to: me.email };
+    } catch (e: any) {
+      throw new HttpError(502, e.message);
+    }
   });
 
   // Personal API tokens (used by the MCP server, scripts and CI).

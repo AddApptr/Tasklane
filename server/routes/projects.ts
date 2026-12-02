@@ -17,7 +17,7 @@ const assetRef = /^image:[A-Za-z0-9_-]{6,64}$/;
 const iconValue = z
   .string()
   .max(120)
-  .refine((v) => /^emoji:.{1,16}$/u.test(v) || /^lucide:[A-Za-z0-9]{1,40}$/.test(v) || assetRef.test(v), 'Invalid icon')
+  .refine((v) => /^emoji:\P{Cc}{1,16}$/u.test(v) || /^lucide:[A-Z][A-Za-z0-9]{0,59}$/.test(v) || /^bi:[a-z0-9][a-z0-9-]{0,59}$/.test(v) || assetRef.test(v), 'Invalid icon')
   .nullable();
 const backgroundValue = z
   .string()
@@ -77,7 +77,12 @@ export default async function projectRoutes(app: FastifyInstance) {
     const role = requireProjectRole(me, p, 'viewer');
     return {
       ...projectDTO(p, role),
-      states: all('SELECT * FROM states WHERE project_id = ? ORDER BY position', [p.id]),
+      // Workflow order: category first (backlog → cancelled), then position, the same way Settings shows it. A new
+      // state gets the highest position, so ordering by position alone would put a new Backlog state after Done.
+      states: all(
+        `SELECT * FROM states WHERE project_id = ? ORDER BY CASE category WHEN 'backlog' THEN 0 WHEN 'unstarted' THEN 1 WHEN 'started' THEN 2 WHEN 'completed' THEN 3 ELSE 4 END, position`,
+        [p.id],
+      ),
       types: all('SELECT * FROM issue_types WHERE project_id = ? ORDER BY position', [p.id]),
       labels: all('SELECT * FROM labels WHERE project_id = ? ORDER BY name', [p.id]),
       cycles: all('SELECT * FROM cycles WHERE project_id = ? ORDER BY CASE status WHEN \'active\' THEN 0 WHEN \'planned\' THEN 1 ELSE 2 END, start_date DESC, created_at DESC', [p.id]),
@@ -117,6 +122,12 @@ export default async function projectRoutes(app: FastifyInstance) {
         source_project_ids: z.array(z.string()).nullable(),
         icon: iconValue,
         background: backgroundValue,
+        dev_repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/, 'Repository must be owner/name').nullable(),
+        dev_sync_states: z.boolean(),
+        dev_claude_review: z.boolean(),
+        dev_state_pr_opened_id: z.string().nullable(),
+        dev_state_pr_merged_id: z.string().nullable(),
+        dev_state_pr_closed_id: z.string().nullable(),
       })
       .partial()
       .parse(req.body);
@@ -131,6 +142,10 @@ export default async function projectRoutes(app: FastifyInstance) {
         if (s.source_project_ids) throw new HttpError(400, `${s.name} is itself an aggregated board`);
       }
       patch.source_project_ids = sources.length ? sources.map((s) => s.id) : null;
+    }
+    for (const f of ['dev_state_pr_opened_id', 'dev_state_pr_merged_id', 'dev_state_pr_closed_id'] as const) {
+      const v = body[f];
+      if (v && !get('SELECT 1 FROM states WHERE id = ? AND project_id = ?', [v, p.id])) throw new HttpError(400, `Unknown state for ${f}`);
     }
     for (const f of ['icon', 'background'] as const) {
       const v = body[f];
@@ -235,7 +250,11 @@ export default async function projectRoutes(app: FastifyInstance) {
       const p = requireProject(req.params.pid);
       requireProjectRole(me, p, minRole);
       if (!get(`SELECT 1 FROM ${table} WHERE id = ? AND project_id = ?`, [req.params.id, p.id])) throw new HttpError(404, 'Not found');
-      update(table, req.params.id, schema.partial().parse(req.body));
+      // partial() still fills in the schema's defaults (icon, is_epic, is_subtask), which would reset every field
+      // the request did not mention. Only write the keys that were actually sent.
+      const sent = (req.body ?? {}) as Record<string, unknown>;
+      const parsed = schema.partial().parse(sent) as Record<string, any>;
+      update(table, req.params.id, Object.fromEntries(Object.entries(parsed).filter(([k]) => k in sent)));
       bus.publish({ type: 'project.updated', projectId: p.id });
       return get(`SELECT * FROM ${table} WHERE id = ?`, [req.params.id]);
     });

@@ -77,6 +77,8 @@ import {
 } from 'lucide-react';
 import { api, type Project } from '../api';
 import { Button, ColorPicker, Popover, Spinner, cx, toastError } from '../ui';
+import { EmojiPicker } from './emoji';
+import { useBootstrapIcons, useLucideAll } from './iconsets';
 
 type Appearance = Pick<Project, 'key' | 'name' | 'color'> & { icon?: string | null; background?: string | null };
 
@@ -91,21 +93,17 @@ export const PROJECT_ICONS: Record<string, LucideIcon> = {
   GraduationCap, Leaf, Sun, Moon, Coffee, Anchor, Compass, Map: MapIcon, Radio,
 };
 
-const EMOJIS = [
-  '🚀', '⚡', '🎯', '🔥', '✨', '⭐', '💎', '🏆', '🧠', '💡',
-  '🛠️', '⚙️', '🧪', '🐛', '🔒', '🛡️', '📦', '🚚', '🛒', '💳',
-  '💰', '📈', '📊', '📣', '📱', '💻', '🖥️', '🌐', '☁️', '🗄️',
-  '🤖', '👾', '🎮', '🎨', '🎬', '🎵', '📸', '📚', '📝', '📌',
-  '🧭', '🗺️', '🏗️', '🏢', '🏠', '🌱', '🌊', '🌙', '☀️', '🌈',
-  '🍀', '🍕', '☕', '🐙', '🦄', '🐝', '🦊', '🐳', '🦅', '🐢',
-  '❤️', '💜', '💙', '💚', '🧡', '💛', '🖤', '🤝', '👥', '🎉',
-];
 
 export const assetUrl = (ref: string) => `/api/project-assets/${ref.slice('image:'.length)}`;
 
 /** The project's avatar: uploaded image, emoji, Lucide icon, or the key's initials on the project colour. */
 export function ProjectIcon({ project, size = 20, className }: { project: Appearance; size?: number; className?: string }) {
   const icon = project.icon ?? '';
+  const lucideName = icon.startsWith('lucide:') ? icon.slice(7) : null;
+  const curated = lucideName ? PROJECT_ICONS[lucideName] : undefined;
+  const allLucide = useLucideAll(!!lucideName && !curated);
+  const biName = icon.startsWith('bi:') ? icon.slice(3) : null;
+  const bi = useBootstrapIcons(!!biName);
   const radius = Math.max(3, Math.round(size / 4.5));
   const base: CSSProperties = { width: size, height: size, borderRadius: radius };
   const cls = cx('inline-flex shrink-0 select-none items-center justify-center overflow-hidden', className);
@@ -117,16 +115,39 @@ export function ProjectIcon({ project, size = 20, className }: { project: Appear
         {icon.slice(6)}
       </span>
     );
-  const Lucide = icon.startsWith('lucide:') ? PROJECT_ICONS[icon.slice(7)] : undefined;
-  if (Lucide)
+  if (biName)
     return (
       <span className={cx(cls, 'text-white')} style={{ ...base, background: project.color }} title={project.name}>
-        <Lucide style={{ width: size * 0.62, height: size * 0.62 }} strokeWidth={2.25} />
+        {bi?.[biName] && <span style={{ fontFamily: 'tl-bootstrap-icons', fontSize: Math.round(size * 0.58), lineHeight: 1 }}>{String.fromCodePoint(bi[biName])}</span>}
+      </span>
+    );
+  const Lucide = curated ?? (lucideName ? allLucide?.[lucideName] : undefined);
+  if (lucideName)
+    return (
+      <span className={cx(cls, 'text-white')} style={{ ...base, background: project.color }} title={project.name}>
+        {Lucide && <Lucide style={{ width: size * 0.62, height: size * 0.62 }} strokeWidth={2.25} />}
       </span>
     );
   return (
     <span className={cx(cls, 'font-bold text-white')} style={{ ...base, background: project.color, fontSize: Math.max(8, Math.round(size * 0.45)) }} title={project.name}>
       {project.key.slice(0, 2)}
+    </span>
+  );
+}
+
+/** Several projects' icons as overlapping chips (like an avatar stack): the projects a combined board shows. */
+export function ProjectIconStack({ projects, size = 20, max = 4, className, ringClassName = 'ring-white dark:ring-zinc-950' }: { projects: Appearance[]; size?: number; max?: number; className?: string; /** Ring colour: the background the stack sits on. */ ringClassName?: string }) {
+  const shown = projects.slice(0, max);
+  const radius = Math.max(3, Math.round(size / 4.5));
+  return (
+    <span className={cx('flex shrink-0 items-center', className)} title={projects.map((p) => p.name).join(' + ')}>
+      {shown.map((p, i) => (
+        // The ring cuts each chip out of the one under it; earlier projects sit on top.
+        <span key={p.key} className={cx('relative flex ring-2', ringClassName)} style={{ borderRadius: radius, marginLeft: i ? -Math.round(size * 0.3) : 0, zIndex: shown.length - i }}>
+          <ProjectIcon project={p} size={size} />
+        </span>
+      ))}
+      {projects.length > max && <span className="pl-1 text-xs text-zinc-500">+{projects.length - max}</span>}
     </span>
   );
 }
@@ -198,14 +219,81 @@ function UploadButton({ projectKey, kind, onUploaded, children }: { projectKey: 
 
 const tabCls = (on: boolean) => cx('rounded px-2 py-1 text-xs font-medium', on ? 'bg-white shadow-sm dark:bg-zinc-700' : 'text-zinc-500 hover:text-zinc-800 dark:hover:text-zinc-200');
 
-/** Popover picker for the project avatar: emoji, Lucide icon (on the project colour) or an uploaded image. */
-export function IconPicker({ project, value, color, onChange }: { project: Appearance; value: string | null; color: string; onChange: (v: string | null) => void }) {
-  const [tab, setTab] = useState<'emoji' | 'icons' | 'upload'>(value?.startsWith('lucide:') ? 'icons' : value?.startsWith('image:') ? 'upload' : 'emoji');
+const GRID_CAP = 270;
+const kebab = (n: string) => n.replace(/([a-z0-9])([A-Z])/g, '$1-$2').replace(/([A-Za-z])([0-9])/g, '$1-$2').toLowerCase();
+
+/** Searchable grid of vector icons drawn on the project colour. */
+function VectorGrid({ items, value, color, onPick, loading, credit }: { items: { id: string; name: string; render: () => ReactNode }[]; value: string | null; color: string; onPick: (id: string) => void; loading: boolean; credit: ReactNode }) {
   const [q, setQ] = useState('');
+  const terms = q.toLowerCase().trim().split(/[\s-]+/).filter(Boolean);
+  const hits = terms.length ? items.filter((i) => terms.every((t) => i.name.includes(t))) : items;
+  const shown = hits.slice(0, GRID_CAP);
+  return (
+    <>
+      <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder={`Search ${items.length ? items.length.toLocaleString() + ' ' : ''}icons`} className="mb-2 h-8 w-full rounded-md border border-zinc-200 bg-transparent px-2.5 text-xs outline-none focus:border-brand-500 dark:border-zinc-700" />
+      <div className="grid h-60 auto-rows-min grid-cols-9 gap-1 overflow-y-auto pr-0.5 scrollbar-thin">
+        {loading ? (
+          <div className="col-span-9 flex h-56 items-center justify-center"><Spinner className="size-5" /></div>
+        ) : !shown.length ? (
+          <div className="col-span-9 py-10 text-center text-xs text-zinc-400">No icons match “{q}”</div>
+        ) : (
+          shown.map((i) => (
+            <button
+              type="button"
+              key={i.id}
+              title={i.name}
+              onClick={() => onPick(i.id)}
+              className={cx('flex size-8 items-center justify-center rounded-md text-white transition hover:scale-110', value === i.id && 'ring-2 ring-zinc-900 ring-offset-1 dark:ring-white dark:ring-offset-zinc-900')}
+              style={{ background: color }}
+            >
+              {i.render()}
+            </button>
+          ))
+        )}
+      </div>
+      <div className="mt-2 flex items-center justify-between gap-2 text-[11px] text-zinc-500">
+        <span>{hits.length > GRID_CAP ? `Showing ${GRID_CAP} of ${hits.length.toLocaleString()} — search to narrow` : `${hits.length.toLocaleString()} icons`}</span>
+        <span className="text-zinc-400">{credit}</span>
+      </div>
+    </>
+  );
+}
+
+function LucideTab({ value, color, onPick }: { value: string | null; color: string; onPick: (v: string) => void }) {
+  const all = useLucideAll();
+  // Curated icons first, then the full set alphabetically.
+  const items = all
+    ? [...new Set([...Object.keys(PROJECT_ICONS), ...Object.keys(all).sort()])].filter((n) => all[n] || PROJECT_ICONS[n]).map((n) => {
+        const I = PROJECT_ICONS[n] ?? all[n];
+        return { id: `lucide:${n}`, name: kebab(n), render: () => <I className="size-4" strokeWidth={2.25} /> };
+      })
+    : [];
+  return <VectorGrid items={items} value={value} color={color} onPick={onPick} loading={!all} credit="Lucide · ISC" />;
+}
+
+function BootstrapTab({ value, color, onPick }: { value: string | null; color: string; onPick: (v: string) => void }) {
+  const bi = useBootstrapIcons();
+  const items = bi
+    ? Object.entries(bi).map(([n, cp]) => ({ id: `bi:${n}`, name: n, render: () => <span style={{ fontFamily: 'tl-bootstrap-icons', fontSize: 16, lineHeight: 1 }}>{String.fromCodePoint(cp)}</span> }))
+    : [];
+  return <VectorGrid items={items} value={value} color={color} onPick={onPick} loading={!bi} credit="Bootstrap Icons · MIT" />;
+}
+
+/** Popover picker for the project avatar: any emoji, Lucide or Bootstrap icon (on the project colour), or an uploaded image. */
+export function IconPicker({ project, value, color, onChange }: { project: Appearance; value: string | null; color: string; onChange: (v: string | null) => void }) {
+  type Tab = 'emoji' | 'lucide' | 'bootstrap' | 'upload';
+  const initial: Tab = value?.startsWith('lucide:') ? 'lucide' : value?.startsWith('bi:') ? 'bootstrap' : value?.startsWith('image:') ? 'upload' : 'emoji';
+  const [tab, setTab] = useState<Tab>(initial);
   const preview = { ...project, color, icon: value };
+  const tabs: [Tab, string][] = [
+    ['emoji', 'Emoji'],
+    ['lucide', 'Lucide'],
+    ['bootstrap', 'Bootstrap'],
+    ['upload', 'Upload'],
+  ];
   return (
     <Popover
-      width={340}
+      width={360}
       trigger={({ toggle }) => (
         <button type="button" onClick={toggle} className="group relative rounded-lg ring-offset-2 hover:ring-2 hover:ring-brand-500/50 dark:ring-offset-zinc-950" title="Change icon">
           <ProjectIcon project={preview} size={56} />
@@ -215,86 +303,44 @@ export function IconPicker({ project, value, color, onChange }: { project: Appea
         </button>
       )}
     >
-      {(close) => (
-        <div className="p-2">
-          <div className="mb-2 flex items-center gap-1">
-            <div className="flex rounded-md bg-zinc-100 p-0.5 dark:bg-zinc-800">
-              <button type="button" className={tabCls(tab === 'emoji')} onClick={() => setTab('emoji')}>Emoji</button>
-              <button type="button" className={tabCls(tab === 'icons')} onClick={() => setTab('icons')}>Icons</button>
-              <button type="button" className={tabCls(tab === 'upload')} onClick={() => setTab('upload')}>Upload</button>
-            </div>
-            <button
-              type="button"
-              onClick={() => {
-                onChange(null);
-                close();
-              }}
-              className="ml-auto flex items-center gap-1 rounded px-1.5 py-1 text-xs text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800"
-              title="Back to the key's initials"
-            >
-              <RotateCcw className="size-3" /> Reset
-            </button>
-          </div>
-          {tab === 'emoji' && (
-            <div className="grid max-h-60 grid-cols-10 gap-0.5 overflow-y-auto scrollbar-thin">
-              {EMOJIS.map((e) => (
-                <button
-                  type="button"
-                  key={e}
-                  onClick={() => {
-                    onChange(`emoji:${e}`);
-                    close();
-                  }}
-                  className={cx('flex size-7 items-center justify-center rounded text-lg hover:bg-zinc-100 dark:hover:bg-zinc-800', value === `emoji:${e}` && 'bg-brand-50 ring-1 ring-brand-500 dark:bg-brand-600/20')}
-                >
-                  {e}
-                </button>
-              ))}
-            </div>
-          )}
-          {tab === 'icons' && (
-            <>
-              <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search icons" className="mb-2 h-7 w-full rounded-md border border-zinc-200 bg-transparent px-2 text-xs outline-none focus:border-brand-500 dark:border-zinc-700" />
-              <div className="grid max-h-56 grid-cols-9 gap-1 overflow-y-auto scrollbar-thin">
-                {Object.entries(PROJECT_ICONS)
-                  .filter(([n]) => n.toLowerCase().includes(q.toLowerCase()))
-                  .map(([name, I]) => (
-                    <button
-                      type="button"
-                      key={name}
-                      title={name}
-                      onClick={() => {
-                        onChange(`lucide:${name}`);
-                        close();
-                      }}
-                      className={cx('flex size-8 items-center justify-center rounded-md text-white transition hover:scale-110', value === `lucide:${name}` && 'ring-2 ring-zinc-900 ring-offset-1 dark:ring-white dark:ring-offset-zinc-900')}
-                      style={{ background: color }}
-                    >
-                      <I className="size-4" strokeWidth={2.25} />
-                    </button>
-                  ))}
+      {(close) => {
+        const pick = (v: string | null) => {
+          onChange(v);
+          close();
+        };
+        return (
+          <div className="p-2">
+            <div className="mb-2 flex items-center gap-1">
+              <div className="flex rounded-md bg-zinc-100 p-0.5 dark:bg-zinc-800">
+                {tabs.map(([id, label]) => (
+                  <button key={id} type="button" className={tabCls(tab === id)} onClick={() => setTab(id)}>
+                    {label}
+                  </button>
+                ))}
               </div>
-              <p className="mt-2 text-[11px] text-zinc-500">Icons use the project colour.</p>
-            </>
-          )}
-          {tab === 'upload' && (
-            <div className="flex flex-col items-center gap-3 py-4 text-center">
-              <ProjectIcon project={preview} size={64} />
-              <UploadButton
-                projectKey={project.key}
-                kind="icon"
-                onUploaded={(ref) => {
-                  onChange(ref);
-                  close();
-                }}
-              >
-                Upload image
-              </UploadButton>
-              <p className="text-[11px] text-zinc-500">Square PNG, JPEG, GIF or WebP, up to 5 MB. 128×128 or larger looks best.</p>
+              <button type="button" onClick={() => pick(null)} className="ml-auto flex items-center gap-1 rounded px-1.5 py-1 text-xs text-zinc-500 hover:bg-zinc-100 dark:hover:bg-zinc-800" title="Back to the key's initials">
+                <RotateCcw className="size-3" /> Reset
+              </button>
             </div>
-          )}
-        </div>
-      )}
+            {tab === 'emoji' && (
+              <div className="-mx-2 -mb-2">
+                <EmojiPicker onPick={(e) => pick(`emoji:${e}`)} />
+              </div>
+            )}
+            {tab === 'lucide' && <LucideTab value={value} color={color} onPick={pick} />}
+            {tab === 'bootstrap' && <BootstrapTab value={value} color={color} onPick={pick} />}
+            {tab === 'upload' && (
+              <div className="flex flex-col items-center gap-3 py-4 text-center">
+                <ProjectIcon project={preview} size={64} />
+                <UploadButton projectKey={project.key} kind="icon" onUploaded={pick}>
+                  Upload image
+                </UploadButton>
+                <p className="text-[11px] text-zinc-500">Square PNG, JPEG, GIF or WebP, up to 5 MB. 128×128 or larger looks best.</p>
+              </div>
+            )}
+          </div>
+        );
+      }}
     </Popover>
   );
 }

@@ -464,6 +464,89 @@ const migrations: string[] = [
   -- Reporters are participants (as in Jira): they watch their issues. Backfill for imported issues filed by someone else.
   INSERT OR IGNORE INTO issue_watchers (issue_id, user_id) SELECT id, reporter_id FROM issues WHERE reporter_id IS NOT NULL;
   `,
+  `
+  -- Forgejo integration (services/forgejo.ts): branches, commits and pull requests linked to issues by key.
+  CREATE TABLE dev_links (
+    id TEXT PRIMARY KEY,
+    issue_id TEXT NOT NULL REFERENCES issues(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL CHECK (kind IN ('branch','commit','pr')),
+    repo TEXT NOT NULL,                -- owner/name
+    ref TEXT NOT NULL,                 -- branch name | commit sha | PR number
+    title TEXT NOT NULL DEFAULT '',    -- branch name | commit subject | PR title
+    url TEXT,
+    author_name TEXT,
+    author_email TEXT,
+    state TEXT,                        -- PR: open | merged | closed
+    head TEXT,                         -- PR source branch | branch a commit was found on
+    base TEXT,                         -- PR target branch | branch a new branch was cut from
+    sha TEXT,
+    occurred_at TEXT,
+    source TEXT NOT NULL DEFAULT 'auto' CHECK (source IN ('auto','manual')),
+    dismissed INTEGER NOT NULL DEFAULT 0, -- removed by hand: automatic matching leaves it hidden
+    extra TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (issue_id, kind, repo, ref)
+  );
+  CREATE INDEX dev_links_ref ON dev_links(kind, repo COLLATE NOCASE, ref);
+  CREATE TABLE dev_repos (
+    full_name TEXT PRIMARY KEY COLLATE NOCASE,
+    html_url TEXT NOT NULL,
+    default_branch TEXT,
+    archived INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+  );
+  -- Per project: the repo "Create branch" suggests, and which state an issue moves to when its PR opens/merges/closes.
+  ALTER TABLE projects ADD COLUMN dev_repo TEXT;
+  ALTER TABLE projects ADD COLUMN dev_sync_states INTEGER NOT NULL DEFAULT 1;
+  ALTER TABLE projects ADD COLUMN dev_state_pr_opened_id TEXT REFERENCES states(id) ON DELETE SET NULL;
+  ALTER TABLE projects ADD COLUMN dev_state_pr_merged_id TEXT REFERENCES states(id) ON DELETE SET NULL;
+  ALTER TABLE projects ADD COLUMN dev_state_pr_closed_id TEXT REFERENCES states(id) ON DELETE SET NULL;
+  UPDATE projects SET
+    dev_state_pr_opened_id = (SELECT id FROM states s WHERE s.project_id = projects.id AND s.name = 'In Review' COLLATE NOCASE LIMIT 1),
+    dev_state_pr_merged_id = (SELECT id FROM states s WHERE s.project_id = projects.id AND s.name = 'Pending' COLLATE NOCASE LIMIT 1),
+    dev_state_pr_closed_id = (SELECT id FROM states s WHERE s.project_id = projects.id AND s.name = 'In Progress' COLLATE NOCASE LIMIT 1);
+  `,
+  `
+  -- Claude seats (services/seats.ts): each person's own Claude Code token, encrypted with TASKLANE_SECRET_KEY.
+  CREATE TABLE claude_seats (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    token_enc TEXT NOT NULL,
+    hint TEXT,
+    created_at TEXT NOT NULL,
+    expires_at TEXT,
+    last_used_at TEXT,
+    last_error TEXT
+  );
+  -- Pull request reviews (services/review.ts) run as claude_runs with mode 'review'.
+  ALTER TABLE claude_runs ADD COLUMN issue_ids TEXT;
+  ALTER TABLE claude_runs ADD COLUMN seat_user_id TEXT REFERENCES users(id) ON DELETE SET NULL;
+  ALTER TABLE claude_runs ADD COLUMN pr_repo TEXT;
+  ALTER TABLE claude_runs ADD COLUMN pr_number INTEGER;
+  ALTER TABLE claude_runs ADD COLUMN pr_sha TEXT;
+  ALTER TABLE claude_runs ADD COLUMN comment_url TEXT;
+  CREATE INDEX claude_runs_pr ON claude_runs(pr_repo, pr_number) WHERE pr_repo IS NOT NULL;
+  -- Per project: review newly opened pull requests automatically.
+  ALTER TABLE projects ADD COLUMN dev_claude_review INTEGER NOT NULL DEFAULT 1;
+  -- Per person: how reviews on their seat run. NULL = workspace default.
+  CREATE TABLE claude_review_prefs (
+    user_id TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+    model TEXT,
+    thinking TEXT CHECK (thinking IN ('adaptive','off')),
+    effort TEXT CHECK (effort IN ('low','medium','high','xhigh','max')),
+    updated_at TEXT NOT NULL
+  );
+  `,
+  `
+  -- The review's comment on the PR: posted as an "in progress" card, then edited into the review.
+  ALTER TABLE claude_runs ADD COLUMN comment_id INTEGER;
+  -- Branches created through the API arrived as refs/heads/<name> and were linked a second time under that name.
+  DELETE FROM dev_links WHERE kind = 'branch' AND ref LIKE 'refs/heads/%';
+  `,
+  `
+  -- An epic's own colour (#rrggbb), shown wherever its issues carry it. NULL = a colour derived from its id.
+  ALTER TABLE issues ADD COLUMN color TEXT;
+  `,
 ];
 
 function migrate() {

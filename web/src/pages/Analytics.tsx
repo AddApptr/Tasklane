@@ -3,7 +3,7 @@ import { useParams } from 'react-router-dom';
 import { useQuery } from '@tanstack/react-query';
 import { BarChart3 } from '../icons';
 import { CalendarDays, ChevronDown } from 'lucide-react';
-import { api, useModules, useProject, useProjects, type Priority } from '../api';
+import { api, useEpics, useProject, useProjects, type Priority } from '../api';
 import { Avatar, Empty, PRIORITIES, PRIORITY_LABEL, Popover, PriorityIcon, Spinner, cx, fmtDate } from '../ui';
 
 interface AnalyticsData {
@@ -29,7 +29,7 @@ export function AnalyticsPage() {
   const [picked, setPicked] = useState('');
   const projectKey = routeKey ?? (picked || undefined);
   const { data: project } = useProject(projectKey);
-  const { data: modules = [] } = useModules(projectKey);
+  const { data: epics = [] } = useEpics(projectKey);
   const [cycle, setCycle] = useState('');
   const [mod, setMod] = useState('');
   const [range, setRange] = useState<DateRange>({ preset: 'all' });
@@ -37,7 +37,7 @@ export function AnalyticsPage() {
   const qs = new URLSearchParams();
   if (projectKey) qs.set('project', projectKey);
   if (projectKey && cycle) qs.set('cycle', cycle);
-  if (projectKey && mod) qs.set('module', mod);
+  if (projectKey && mod) qs.set('epic', mod);
   if (from) qs.set('from', from);
   if (to) qs.set('to', to);
   const { data, isLoading } = useQuery({ queryKey: ['analytics', qs.toString()], queryFn: () => api<AnalyticsData>(`/api/analytics?${qs}`) });
@@ -45,7 +45,7 @@ export function AnalyticsPage() {
   const t = data?.totals ?? {};
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800">
+      <div className="flex h-14 shrink-0 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800">
         <BarChart3 className="size-4 text-zinc-500" />
         <span className="font-medium">Analytics</span>
         {routeKey && <span className="text-sm text-zinc-500">{project?.name}</span>}
@@ -82,9 +82,9 @@ export function AnalyticsPage() {
               </select>
               <select className={selectCls} value={mod} onChange={(e) => setMod(e.target.value)}>
                 <option value="">All epics</option>
-                {modules.map((m) => (
+                {epics.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.name}
+                    {m.key} {m.title}
                   </option>
                 ))}
               </select>
@@ -102,7 +102,7 @@ export function AnalyticsPage() {
             {range.preset === 'all' ? 'Analytics appear once issues exist in the selected scope.' : 'Try a wider date range.'}
           </Empty>
         ) : (
-          <div className="w-full max-w-[1600px] space-y-6 px-6 py-6 lg:px-8">
+          <div className="w-full space-y-6 px-6 py-6 lg:px-8">
             <div className="grid grid-cols-2 gap-3 md:grid-cols-5">
               <Tile label="Open issues" value={t.open ?? 0} sub={`of ${t.total} ${range.preset === 'all' ? 'total' : 'created in range'}`} />
               <Tile label="Overdue" value={t.overdue ?? 0} tone={t.overdue ? 'red' : undefined} />

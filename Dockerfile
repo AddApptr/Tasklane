@@ -18,6 +18,7 @@ WORKDIR /app
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist ./dist
 COPY package.json ./
+COPY instrument.mjs ./
 COPY server ./server
 COPY mcp ./mcp
 RUN mkdir -p /data && chown -R node:node /data

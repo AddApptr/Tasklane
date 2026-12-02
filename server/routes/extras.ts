@@ -1,3 +1,6 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { pipeline } from 'node:stream/promises';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { all, get, getSetting, id, insert, now, run, setSetting, update } from '../db.ts';
@@ -6,56 +9,38 @@ import { addComment, createIssue, hydrate, listIssues, requireProject, updateIss
 import { bus, type AppEvent } from '../events.ts';
 import { loadIssue } from './issues.ts';
 import { bitbucketAuth, githubToken } from '../services/git.ts';
+import { forgejoToken, forgejoUrl, forgejoWebhookSecret } from '../services/forgejo.ts';
+import { config } from '../config.ts';
 
-/** Modules (epics), pages, intake, archive, worklogs, reactions, analytics, webhooks, search, SSE. */
+const LOGO_MIME = /^image\/(png|jpe?g|gif|webp)$/;
+const LOGO_MAX = 2 * 1024 * 1024;
+const logoPath = (lid: string) => path.join(config.uploadsDir, `workspace-logo-${lid}`);
+/** Versioned URL of the uploaded workspace logo, or null when none is set. */
+const workspaceLogoUrl = () => {
+  const lid = getSetting('workspace_logo');
+  return lid ? `/api/workspace/logo?v=${lid}` : null;
+};
+
+/** Epics, pages, intake, archive, worklogs, reactions, analytics, webhooks, search, SSE. */
 export default async function extraRoutes(app: FastifyInstance) {
-  // ---- Modules ----
-  const moduleSchema = z.object({
-    name: z.string().min(1),
-    description: z.string(),
-    status: z.enum(['backlog', 'planned', 'in_progress', 'paused', 'completed', 'cancelled']),
-    lead_id: z.string().nullable(),
-    start_date: z.string().nullable(),
-    target_date: z.string().nullable(),
-  });
-
-  app.get<{ Params: { pid: string } }>('/api/projects/:pid/modules', async (req) => {
+  // ---- Epics ----
+  // An epic is an issue of an epic type (that is how Jira epics are imported); its issues are its direct children.
+  app.get<{ Params: { pid: string } }>('/api/projects/:pid/epics', async (req) => {
     const me = requireUser(req);
     const p = requireProject(req.params.pid);
     requireProjectRole(me, p, 'viewer');
     return all(
-      `SELECT m.*,
-        (SELECT COUNT(*) FROM issue_modules im JOIN issues i ON i.id = im.issue_id WHERE im.module_id = m.id AND i.archived_at IS NULL) AS total,
-        (SELECT COUNT(*) FROM issue_modules im JOIN issues i ON i.id = im.issue_id JOIN states s ON s.id = i.state_id
-          WHERE im.module_id = m.id AND s.category IN ('completed','cancelled') AND i.archived_at IS NULL) AS done
-       FROM modules m WHERE m.project_id = ? ORDER BY m.created_at DESC`,
-      [p.id],
+      `SELECT e.id, e.project_id, e.number, ? || '-' || e.number AS key, e.title, e.color, e.start_date, e.due_date, e.updated_at,
+         s.name AS state_name, s.color AS state_color, s.category AS state_category,
+         (SELECT user_id FROM issue_assignees WHERE issue_id = e.id LIMIT 1) AS lead_id,
+         (SELECT COUNT(*) FROM issues c WHERE c.parent_id = e.id AND c.archived_at IS NULL) AS total,
+         (SELECT COUNT(*) FROM issues c JOIN states cs ON cs.id = c.state_id
+           WHERE c.parent_id = e.id AND c.archived_at IS NULL AND cs.category IN ('completed','cancelled')) AS done
+       FROM issues e JOIN issue_types t ON t.id = e.type_id JOIN states s ON s.id = e.state_id
+       WHERE e.project_id = ? AND t.is_epic = 1 AND e.archived_at IS NULL AND (e.intake_status IS NULL OR e.intake_status = 'accepted')
+       ORDER BY e.number DESC`,
+      [p.key, p.id],
     );
-  });
-  app.post<{ Params: { pid: string } }>('/api/projects/:pid/modules', async (req) => {
-    const me = requireUser(req);
-    const p = requireProject(req.params.pid);
-    requireProjectRole(me, p, 'member');
-    const body = moduleSchema.partial().extend({ name: z.string().min(1) }).parse(req.body);
-    const row = insert('modules', { id: id(), project_id: p.id, ...body, created_at: now() });
-    bus.publish({ type: 'project.updated', projectId: p.id });
-    return row;
-  });
-  app.patch<{ Params: { pid: string; mid: string } }>('/api/projects/:pid/modules/:mid', async (req) => {
-    const me = requireUser(req);
-    const p = requireProject(req.params.pid);
-    requireProjectRole(me, p, 'member');
-    update('modules', req.params.mid, moduleSchema.partial().parse(req.body));
-    bus.publish({ type: 'project.updated', projectId: p.id });
-    return get('SELECT * FROM modules WHERE id = ?', [req.params.mid]);
-  });
-  app.delete<{ Params: { pid: string; mid: string } }>('/api/projects/:pid/modules/:mid', async (req) => {
-    const me = requireUser(req);
-    const p = requireProject(req.params.pid);
-    requireProjectRole(me, p, 'admin');
-    run('DELETE FROM modules WHERE id = ? AND project_id = ?', [req.params.mid, p.id]);
-    bus.publish({ type: 'project.updated', projectId: p.id });
-    return { ok: true };
   });
 
   // ---- Pages (docs) ----
@@ -145,6 +130,25 @@ export default async function extraRoutes(app: FastifyInstance) {
     return { ok: true };
   });
 
+  // Archive sweep: everything closed that is no longer in play. An issue stays if it is open (the backlog and
+  // work in progress are never archived) or if it sits in a sprint that is still active or planned, so the
+  // current sprint keeps its Done column. `dry_run` only counts.
+  app.post<{ Params: { pid: string } }>('/api/projects/:pid/archive-closed', async (req) => {
+    const me = requireUser(req);
+    const p = requireProject(req.params.pid);
+    requireProjectRole(me, p, 'admin');
+    const body = z.object({ dry_run: z.boolean().optional() }).parse(req.body ?? {});
+    const where = `project_id = ? AND archived_at IS NULL
+      AND state_id IN (SELECT id FROM states WHERE category IN ('completed','cancelled'))
+      AND (cycle_id IS NULL OR cycle_id IN (SELECT id FROM cycles WHERE status = 'completed'))`;
+    const count = get<{ n: number }>(`SELECT COUNT(*) n FROM issues WHERE ${where}`, [p.id])!.n;
+    if (!body.dry_run && count) {
+      run(`UPDATE issues SET archived_at = ? WHERE ${where}`, [now(), p.id]);
+      bus.publish({ type: 'project.updated', projectId: p.id });
+    }
+    return { archived: body.dry_run ? 0 : count, matching: count };
+  });
+
   // ---- Worklogs (time tracking) ----
   app.get<{ Params: { key: string } }>('/api/issues/:key/worklogs', async (req) => {
     const me = requireUser(req);
@@ -188,7 +192,7 @@ export default async function extraRoutes(app: FastifyInstance) {
   });
 
   // ---- Analytics ----
-  app.get<{ Querystring: { project?: string; cycle?: string; module?: string; from?: string; to?: string } }>('/api/analytics', async (req) => {
+  app.get<{ Querystring: { project?: string; cycle?: string; epic?: string; from?: string; to?: string } }>('/api/analytics', async (req) => {
     const me = requireUser(req);
     let projectIds = visibleProjectIds(me);
     if (req.query.project) {
@@ -206,9 +210,9 @@ export default async function extraRoutes(app: FastifyInstance) {
       scope.push('i.cycle_id = ?');
       params.push(req.query.cycle);
     }
-    if (req.query.module) {
-      scope.push('i.id IN (SELECT issue_id FROM issue_modules WHERE module_id = ?)');
-      params.push(req.query.module);
+    if (req.query.epic) {
+      scope.push('i.parent_id = ?');
+      params.push(req.query.epic);
     }
     // Trend uses the base scope (so issues created before the range but closed inside it still count as closed);
     // every other breakdown is limited to issues created within the range.
@@ -311,15 +315,15 @@ export default async function extraRoutes(app: FastifyInstance) {
       ? all(
           `SELECT a.*, p.key || '-' || i.number AS issue_key, i.title AS issue_title, u.name AS actor_name, u.color AS actor_color, u.avatar_url AS actor_avatar FROM activities a
              JOIN issues i ON i.id = a.issue_id JOIN projects p ON p.id = i.project_id LEFT JOIN users u ON u.id = a.actor_id
-            WHERE i.project_id IN (${projectIds.map(() => '?').join(',')}) ORDER BY a.created_at DESC LIMIT 30`,
+            WHERE i.project_id IN (${projectIds.map(() => '?').join(',')}) AND i.archived_at IS NULL ORDER BY a.created_at DESC LIMIT 30`,
           projectIds,
         )
       : [];
     const activeCycles = projectIds.length
       ? all(
           `SELECT c.*, p.key AS project_key,
-             (SELECT COUNT(*) FROM issues i WHERE i.cycle_id = c.id) total,
-             (SELECT COUNT(*) FROM issues i JOIN states s ON s.id = i.state_id WHERE i.cycle_id = c.id AND s.category IN ('completed','cancelled')) done
+             (SELECT COUNT(*) FROM issues i WHERE i.cycle_id = c.id AND i.archived_at IS NULL) total,
+             (SELECT COUNT(*) FROM issues i JOIN states s ON s.id = i.state_id WHERE i.cycle_id = c.id AND i.archived_at IS NULL AND s.category IN ('completed','cancelled')) done
              FROM cycles c JOIN projects p ON p.id = c.project_id WHERE c.status = 'active' AND c.project_id IN (${projectIds.map(() => '?').join(',')})`,
           projectIds,
         )
@@ -350,9 +354,19 @@ export default async function extraRoutes(app: FastifyInstance) {
     requireUser(req);
     return {
       name: getSetting('workspace_name') ?? 'Tasklane',
+      logoUrl: workspaceLogoUrl(),
       slack: { botTokenConfigured: !!(process.env.SLACK_BOT_TOKEN || getSetting('slack_bot_token')), signingSecretConfigured: !!(process.env.SLACK_SIGNING_SECRET || getSetting('slack_signing_secret')), defaultChannel: getSetting('slack_default_channel') },
       claude: { apiKeyConfigured: !!(process.env.ANTHROPIC_API_KEY || getSetting('anthropic_api_key')), model: getSetting('claude_model') ?? process.env.TASKLANE_CLAUDE_MODEL ?? 'claude-opus-5-5' },
       git: { githubTokenConfigured: !!githubToken(), bitbucketConfigured: !!bitbucketAuth(), bitbucketEmail: bitbucketAuth()?.email ?? getSetting('bitbucket_email') },
+      forgejo: {
+        url: forgejoUrl(),
+        urlFromEnv: !!process.env.FORGEJO_URL,
+        tokenConfigured: !!forgejoToken(),
+        tokenFromEnv: !!process.env.FORGEJO_TOKEN,
+        webhookSecretConfigured: !!forgejoWebhookSecret(),
+        webhookSecretFromEnv: !!process.env.FORGEJO_WEBHOOK_SECRET,
+        lastSync: getSetting('forgejo_last_sync'),
+      },
     };
   });
   app.patch('/api/workspace', async (req) => {
@@ -368,10 +382,54 @@ export default async function extraRoutes(app: FastifyInstance) {
         github_token: z.string().nullable(),
         bitbucket_email: z.string().nullable(),
         bitbucket_api_token: z.string().nullable(),
+        forgejo_url: z.string().nullable(),
+        forgejo_token: z.string().nullable(),
+        forgejo_webhook_secret: z.string().nullable(),
       })
       .partial()
       .parse(req.body);
     for (const [k, v] of Object.entries(body)) setSetting(k === 'name' ? 'workspace_name' : k, v === '' ? null : (v ?? null));
+    return { ok: true };
+  });
+
+  // ---- Workspace logo (sidebar mark + favicon) ----
+  // Served without auth so the browser can use it as the favicon on the sign-in page too.
+  app.get('/api/workspace/logo', async (_req, reply) => {
+    const lid = getSetting('workspace_logo');
+    const mime = getSetting('workspace_logo_mime');
+    if (!lid || !mime || !fs.existsSync(logoPath(lid))) throw new HttpError(404, 'Not found');
+    reply.header('content-type', mime);
+    reply.header('cache-control', 'public, max-age=31536000, immutable');
+    reply.header('x-content-type-options', 'nosniff');
+    return reply.send(fs.createReadStream(logoPath(lid)));
+  });
+  app.post('/api/workspace/logo', async (req) => {
+    requireOrgAdmin(req);
+    const file = await req.file({ limits: { fileSize: LOGO_MAX } });
+    if (!file) throw new HttpError(400, 'No file');
+    if (!LOGO_MIME.test(file.mimetype)) {
+      file.file.resume();
+      throw new HttpError(400, 'Use a PNG, JPEG, GIF or WebP image');
+    }
+    const lid = id();
+    const dest = logoPath(lid);
+    await pipeline(file.file, fs.createWriteStream(dest));
+    if (file.file.truncated) {
+      fs.rmSync(dest, { force: true });
+      throw new HttpError(413, 'Image too large (max 2 MB)');
+    }
+    const old = getSetting('workspace_logo');
+    setSetting('workspace_logo', lid);
+    setSetting('workspace_logo_mime', file.mimetype);
+    if (old) fs.rmSync(logoPath(old), { force: true });
+    return { logoUrl: workspaceLogoUrl() };
+  });
+  app.delete('/api/workspace/logo', async (req) => {
+    requireOrgAdmin(req);
+    const old = getSetting('workspace_logo');
+    setSetting('workspace_logo', null);
+    setSetting('workspace_logo_mime', null);
+    if (old) fs.rmSync(logoPath(old), { force: true });
     return { ok: true };
   });
 

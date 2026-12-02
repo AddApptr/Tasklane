@@ -22,6 +22,9 @@ globalThis.fetch = (async (url: any, init?: any) => {
     const idToken = ['e30', Buffer.from(JSON.stringify(claims)).toString('base64url'), 'sig'].join('.');
     return new Response(JSON.stringify({ id_token: idToken }), { status: 200, headers: { 'content-type': 'application/json' } });
   }
+  // Fake profile pictures: Google's generated letter tile is a PNG, an uploaded photo a JPEG.
+  if (String(url).startsWith('https://lh3.googleusercontent.com/'))
+    return new Response('x', { status: 200, headers: { 'content-type': String(url).includes('letter') ? 'image/png' : 'image/jpeg' } });
   return realFetch(url, init);
 }) as typeof fetch;
 
@@ -109,4 +112,18 @@ test('deactivated users stay out', async () => {
   await app.inject({ method: 'PATCH', url: `/api/users/${ana.id}`, payload: { active: false }, headers: { cookie: boss } });
   const res = await signIn({ email: 'ana@example.com', hd: 'example.com' });
   assert.match(decodeURIComponent(res.headers.location as string), /deactivated/);
+});
+
+test("a real Google photo is kept, Google's generated letter tile is dropped for our initials", async () => {
+  const { get } = await import('../server/db.ts');
+  const avatar = (email: string) => get<{ avatar_url: string | null }>('SELECT avatar_url FROM users WHERE email = ?', [email])!.avatar_url;
+  const photo = 'https://lh3.googleusercontent.com/a/photo=s96-c';
+  const tile = 'https://lh3.googleusercontent.com/a/letter=s96-c';
+  assert.equal((await signIn({ email: 'photo@example.com', hd: 'example.com', name: 'Has Photo', picture: photo })).statusCode, 302);
+  assert.equal(avatar('photo@example.com'), photo);
+  assert.equal((await signIn({ email: 'tile@example.com', hd: 'example.com', name: 'No Photo', picture: tile })).statusCode, 302);
+  assert.equal(avatar('tile@example.com'), null);
+  // Removing the photo later clears a stored one on the next sign-in.
+  await signIn({ email: 'photo@example.com', hd: 'example.com', name: 'Has Photo', picture: tile });
+  assert.equal(avatar('photo@example.com'), null);
 });

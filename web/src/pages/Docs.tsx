@@ -3,6 +3,7 @@ import { useNavigate, useParams } from 'react-router-dom';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { Archive, ChevronDown, ChevronRight, FileText, Link2, Lock, MoreHorizontal, Plus, Trash2, Unlock, Eye, Pencil, Columns2 } from '../icons';
 import { api, useMe, useProject, useUserMap, type Page } from '../api';
+import { EmojiButton, insertAtCaret, useEmojiAutocomplete } from '../components/emoji';
 import { Button, Empty, Markdown, MenuItem, Modal, Popover, Spinner, Toggle, cx, timeAgo, toast, toastError } from '../ui';
 
 export function PagesPage() {
@@ -37,7 +38,7 @@ export function PagesPage() {
 
   return (
     <div className="flex h-full flex-col">
-      <div className="flex h-12 shrink-0 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800">
+      <div className="flex h-14 shrink-0 items-center gap-2 border-b border-zinc-200 px-4 dark:border-zinc-800">
         <FileText className="size-4 text-zinc-500" />
         <span className="font-medium">Pages</span>
         <span className="text-sm text-zinc-500">{project?.name}</span>
@@ -124,6 +125,8 @@ function PageEditor({ pageId, projectKey, canEdit }: { pageId: string; projectKe
   const { data: page, isLoading, error } = useQuery({ queryKey: ['page', pageId], queryFn: () => api<Page>(`/api/pages/${pageId}`) });
   const [title, setTitle] = useState('');
   const [body, setBody] = useState('');
+  const bodyRef = useRef<HTMLTextAreaElement>(null);
+  const emoji = useEmojiAutocomplete(bodyRef, body, setBody);
   const [mode, setMode] = useState<Mode>(() => {
     try {
       return (localStorage.getItem('tl-page-mode') as Mode) || 'split';
@@ -193,7 +196,7 @@ function PageEditor({ pageId, projectKey, canEdit }: { pageId: string; projectKe
   const updatedBy = page.updated_by ? users.get(page.updated_by)?.name : null;
 
   return (
-    <div className="w-full max-w-[1600px] px-6 py-6 lg:px-8">
+    <div className="w-full px-6 py-6 lg:px-8">
       <div className="mb-4 flex items-center gap-2 text-xs text-zinc-500">
         {!!page.is_private && (
           <span className="flex items-center gap-1">
@@ -210,6 +213,7 @@ function PageEditor({ pageId, projectKey, canEdit }: { pageId: string; projectKe
           {updatedBy && saveState === 'saved' ? ` by ${updatedBy}` : ''}
         </span>
         <div className="ml-auto flex items-center gap-1">
+          {editable && effectiveMode !== 'preview' && <EmojiButton align="end" className="size-7" onPick={(e) => insertAtCaret(bodyRef.current, body, e, setBody)} />}
           {editable && (
             <div className="flex rounded-md bg-zinc-100 p-0.5 dark:bg-zinc-800">
               {(
@@ -289,10 +293,18 @@ function PageEditor({ pageId, projectKey, canEdit }: { pageId: string; projectKe
 
       <div className={cx('grid gap-6', effectiveMode === 'split' && 'lg:grid-cols-2')}>
         {effectiveMode !== 'preview' && (
+          <div className="relative">
+          {emoji.popup}
           <textarea
+            ref={bodyRef}
             value={body}
-            onChange={(e) => setBody(e.target.value)}
+            onChange={(e) => {
+              setBody(e.target.value);
+              emoji.onInput(e.target.value, e.target.selectionStart);
+            }}
+            onBlur={emoji.close}
             onKeyDown={(e) => {
+              if (emoji.onKeyDown(e)) return;
               if ((e.metaKey || e.ctrlKey) && e.key === 's') {
                 e.preventDefault();
                 patch({ title, body });
@@ -301,6 +313,7 @@ function PageEditor({ pageId, projectKey, canEdit }: { pageId: string; projectKe
             placeholder="Write in markdown… headings, lists, tables, code blocks, - [ ] checklists"
             className="min-h-[60vh] w-full resize-none rounded-lg border border-zinc-200 bg-transparent p-4 font-mono text-[13px] leading-6 outline-none focus:border-brand-500 dark:border-zinc-800"
           />
+          </div>
         )}
         {effectiveMode !== 'edit' && <div className={cx(effectiveMode === 'split' && 'rounded-lg border border-dashed border-zinc-200 p-4 dark:border-zinc-800')}>{body.trim() ? <Markdown text={body} /> : <p className="text-sm italic text-zinc-400">Empty page</p>}</div>}
       </div>
