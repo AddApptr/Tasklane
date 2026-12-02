@@ -1,0 +1,37 @@
+@import "tailwindcss";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+@theme {
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  --color-brand-50: #eef2ff;
+  --color-brand-100: #e0e7ff;
+  --color-brand-500: #6366f1;
+  --color-brand-600: #4f46e5;
+  --color-brand-700: #4338ca;
+}
+
+html, body, #root { height: 100%; }
+body { @apply bg-white text-zinc-900 antialiased dark:bg-zinc-950 dark:text-zinc-100; font-size: 14px; }
+
+/* Rendered markdown (descriptions, comments, pages) */
+.prose-tl { @apply text-[14px] leading-6 break-words; }
+.prose-tl h1 { @apply text-xl font-semibold mt-4 mb-2; }
+.prose-tl h2 { @apply text-lg font-semibold mt-4 mb-2; }
+.prose-tl h3 { @apply text-base font-semibold mt-3 mb-1; }
+.prose-tl p { @apply my-2; }
+.prose-tl ul { @apply list-disc pl-6 my-2; }
+.prose-tl ol { @apply list-decimal pl-6 my-2; }
+.prose-tl li > input[type=checkbox] { @apply mr-1.5 align-middle; }
+.prose-tl a { @apply text-brand-600 underline underline-offset-2 dark:text-brand-500; }
+.prose-tl code { @apply rounded bg-zinc-100 px-1 py-0.5 text-[12.5px] font-mono dark:bg-zinc-800; }
+.prose-tl pre { @apply my-2 overflow-x-auto rounded-md bg-zinc-100 p-3 text-[12.5px] dark:bg-zinc-900; }
+.prose-tl pre code { @apply bg-transparent p-0; }
+.prose-tl blockquote { @apply border-l-4 border-zinc-300 pl-3 text-zinc-600 my-2 dark:border-zinc-700 dark:text-zinc-400; }
+.prose-tl table { @apply my-2 border-collapse text-sm; }
+.prose-tl th, .prose-tl td { @apply border border-zinc-200 px-2 py-1 dark:border-zinc-700; }
+.prose-tl img { @apply max-w-full rounded; }
+.prose-tl hr { @apply my-4 border-zinc-200 dark:border-zinc-800; }
+
+.scrollbar-thin::-webkit-scrollbar { width: 8px; height: 8px; }
+.scrollbar-thin::-webkit-scrollbar-thumb { @apply rounded bg-zinc-300 dark:bg-zinc-700; }

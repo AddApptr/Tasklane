@@ -1,0 +1,44 @@
+# Tasklane — self-hosted issue tracker.
+#   cp .env.example .env   # fill in at least TASKLANE_BASE_URL
+#   docker compose up -d --build
+#   open http://localhost:8080 and create the owner account
+services:
+  tasklane:
+    build: .
+    image: tasklane:latest
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      - "${TASKLANE_PORT:-8080}:8080"
+    volumes:
+      # Database, uploads, repo clones and Claude worktrees.
+      - tasklane-data:/data
+      # Optional: SSH key so Claude runs can clone/push git@ remotes (read-only).
+      # - ~/.ssh/tasklane_deploy_key:/home/node/.ssh/id_ed25519:ro
+      # - ./known_hosts:/home/node/.ssh/known_hosts:ro
+      # Optional: mount existing checkouts and point a project's "repo path" at /repos/<name>.
+      # - /srv/repos:/repos
+    # Claude runs execute code from your repos; keep the container unprivileged.
+    security_opt:
+      - no-new-privileges:true
+
+  # Optional HTTPS reverse proxy with automatic Let's Encrypt certificates:
+  #   set TASKLANE_DOMAIN in .env, then: docker compose --profile tls up -d
+  caddy:
+    image: caddy:2.10-alpine
+    profiles: ["tls"]
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      TASKLANE_DOMAIN: ${TASKLANE_DOMAIN:-tasklane.localhost}
+    command: caddy reverse-proxy --from ${TASKLANE_DOMAIN:-tasklane.localhost} --to tasklane:8080
+    volumes:
+      - caddy-data:/data
+    depends_on:
+      - tasklane
+
+volumes:
+  tasklane-data:
+  caddy-data:
