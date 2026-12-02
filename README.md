@@ -4,6 +4,15 @@ A self-hosted issue tracker for internal teams: an open-source alternative to Ji
 
 Single container, single SQLite file, `docker compose up`.
 
+![Kanban board with issues grouped by workflow state](docs/images/board.png)
+
+| | |
+|---|---|
+| ![Issue page with description, Claude assist panel, details and time tracking](docs/images/issue.png) | ![Sprint board with burndown chart](docs/images/sprint.png) |
+| **Issues** with a Claude panel to refine, break down, estimate and implement | **Sprints** with a burndown chart |
+| ![Timeline view with draggable bars per issue](docs/images/timeline.png) | ![List view in dark mode](docs/images/list-dark.png) |
+| **Timeline** to schedule work by dragging | **List** layout, in dark mode |
+
 ## Features
 
 | Area | What you get |
