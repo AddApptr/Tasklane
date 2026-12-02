@@ -1,8 +1,29 @@
-# Tasklane
+<p align="center">
+  <img src="docs/images/logo.svg" width="96" height="96" alt="Tasklane logo">
+</p>
 
-A self-hosted issue tracker for internal teams: an open-source alternative to Jira, with Slack and Claude built in. Claude can draft, refine, estimate and break down issues, and it can **implement an issue in your repo and open the pull request**.
+<h1 align="center">Tasklane</h1>
 
-Single container, single SQLite file, `docker compose up`.
+<p align="center">
+  <strong>The self-hosted issue tracker where Claude implements the ticket and opens the pull request.</strong><br>
+  An open-source alternative to Jira, with Slack and Claude built in.
+</p>
+
+<p align="center">
+  <a href="https://github.com/AddApptr/Tasklane/actions/workflows/ci.yml"><img src="https://github.com/AddApptr/Tasklane/actions/workflows/ci.yml/badge.svg" alt="CI status"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/node-%E2%89%A5%2024-brightgreen" alt="Node 24 or newer">
+  <img src="https://img.shields.io/badge/deploy-docker%20compose-2496ed" alt="Deploys with Docker Compose">
+</p>
+
+<p align="center">
+  <a href="#quick-start-docker-compose">Quick start</a> ·
+  <a href="#features">Features</a> ·
+  <a href="#claude">Claude</a> ·
+  <a href="#moving-off-jira">Jira import</a> ·
+  <a href="docs/claude-code.md">MCP</a> ·
+  <a href="CONTRIBUTING.md">Contributing</a>
+</p>
 
 ![Kanban board with issues grouped by workflow state](docs/images/board.png)
 
@@ -12,6 +33,14 @@ Single container, single SQLite file, `docker compose up`.
 | **Issues** with a Claude panel to refine, break down, estimate and implement | **Sprints** with a burndown chart |
 | ![Timeline view with draggable bars per issue](docs/images/timeline.png) | ![List view in dark mode](docs/images/list-dark.png) |
 | **Timeline** to schedule work by dragging | **List** layout, in dark mode |
+
+## Why Tasklane
+
+- **Claude does the work, not just the writing.** Hand an issue to Claude and it implements it in an isolated git worktree, runs the tests, pushes a branch, opens a GitHub or Bitbucket PR and reports back on the issue with the cost and a live log.
+- **One container, one SQLite file.** No Postgres, Redis or queue to operate. `docker compose up` and you are running; back up a single volume.
+- **Migrate from Jira without losing history.** The importer brings projects, workflows, sprints, epics, story points, comments and people, and keeps your issue numbers.
+- **Works where your team already is.** Slack slash commands and notifications, plus an MCP server so Claude Code, Claude Desktop and claude.ai can read and update the tracker.
+- **Everything you expect from a tracker.** Boards, sprints with burndown, epics, timeline, calendar, intake triage, wiki pages, analytics, roles and private projects.
 
 ## Features
 
