@@ -642,7 +642,7 @@ export function addComment(actor: User | null, issue: IssueRow, body: string, so
   return c;
 }
 
-/** `@handle` where handle is the email local part, e.g. `@marco.pajares`. */
+/** `@handle` where handle is the email local part, e.g. `@jane.doe`. */
 export function mentionedUserIds(body: string): string[] {
   const handles = [...body.matchAll(/(^|\s)@([a-zA-Z0-9._-]+)/g)].map((m) => m[2].toLowerCase().replace(/[.]+$/, ''));
   if (!handles.length) return [];
